@@ -1,0 +1,23 @@
+[workspace]
+members = [
+    "crates/sense-mesh-core",
+    "crates/sense-mesh-bench",
+    "crates/sense-mesh-wasm",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/gohaisee/sense-mesh"
+authors = ["Nikita Bondarev <ohmyroronoa@gmail.com>"]
+
+[workspace.dependencies]
+sense-core = { git = "https://github.com/gohaisee/sense.git", tag = "v1.1.0" }
+sense-mesh-core = { path = "crates/sense-mesh-core" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,12 @@
+[package]
+name = "sense-mesh-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Reproducible 5-scenario benchmark suite for sense-mesh (stale retraction, privacy isolation, Byzantine immunity, coding swarm, 10K-agent scale)."
+
+[dependencies]
+sense-core.workspace = true
+sense-mesh-core.workspace = true
