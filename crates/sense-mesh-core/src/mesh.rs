@@ -1,0 +1,1551 @@
+//! `SenseMesh`: coherent 1.58-bit bounded swarm memory orchestrator for 1..10,000+ agents.
+//!
+//! Combines:
+//! - `sense-core` v1.1.0 primitives (`SenseCoreEngine`, `Codec::Ternary158Bit`, `QueryRepr`,
+//!   `simd::ternary_counts_u8`, `MicroGraph`, `check_zero_llm_supersede`, `fnv1a_64`),
+//! - MESI cache coherence (`DirectoryPush` and decentralized `GossipRetraction`),
+//! - Fail-closed mathematical privacy rings (`Private` / `Group` / `Public`),
+//! - Per-agent online 1.58-bit STE trust immunity against Byzantine/hallucinating agents.
+
+use core::fmt;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use crate::coherence::{CoherenceMode, FactDirectory, MesiState, TombstoneTable};
+use crate::core_bridge::{
+    Codec, MicroGraph, SenseConfig, SenseCoreEngine, SourceType, SupersedeRelation,
+    check_zero_llm_supersede, simd,
+};
+use crate::gossip::{
+    BIT_KEY_BYTES, DeterministicRng, ENVELOPE_BYTES, FactKey, GossipEnvelope, KEY_DIM,
+    encode_bit_key, prepare_query_64, sanitize_key_vec, score_bit_key, score_bit_key_pair,
+};
+use crate::scope::{AgentId, AgentIdentity, GroupId, Scope, ScopeAudit, ScopePolicy};
+use crate::trust::{TrustConfig, TrustController};
+
+/// Configuration for [`SenseMesh`].
+#[derive(Debug, Clone)]
+pub struct MeshConfig {
+    pub coherence_mode: CoherenceMode,
+    /// Enable MESI invalidation (set `false` only to emulate legacy naive gossip baselines).
+    pub enable_mesi: bool,
+    /// Enable per-agent online 1.58-bit STE trust immunity (set `false` for `SenseMeshNoTrust` ablation).
+    pub enable_trust: bool,
+    pub trust: TrustConfig,
+    /// Enable 2-hop associative recall via `sense_core::MicroGraph` (filtered through `ScopePolicy`).
+    pub enable_2hop: bool,
+    /// Allocate a full local `SenseCoreEngine` eagerly per agent.
+    ///
+    /// When `false` (recommended for 5,000..10,000+ agents), `SenseCoreEngine` is allocated lazily
+    /// only when an agent writes `Scope::Private` facts, keeping Peak RSS well under 200 MB at 10K scale.
+    pub eager_local_engine: bool,
+    /// Per-agent `SenseCoreEngine` byte budget (used for private L1 memory).
+    pub local_engine_budget_bytes: usize,
+    /// Maximum number of 40-byte `BitPointer` slots resident in each agent's L1 gossip cache.
+    pub agent_l1_capacity: usize,
+    /// Bounded tombstone table capacity per agent.
+    pub tombstone_capacity: usize,
+    /// Number of peer neighbors sampled per agent per gossip tick.
+    pub gossip_fanout: usize,
+    /// Maximum live envelopes pushed per selected neighbor per tick.
+    pub gossip_batch_size: usize,
+    /// Fanout for epidemic MESI retraction waves in `GossipRetraction` mode.
+    pub retraction_fanout: usize,
+    /// Minimum 1.58-bit cosine score required to return a candidate on `query_agent`.
+    pub query_sim_thresh: f32,
+    /// Deterministic PRNG seed for topology and gossip sampling.
+    pub seed: u64,
+}
+
+impl Default for MeshConfig {
+    fn default() -> Self {
+        Self {
+            coherence_mode: CoherenceMode::DirectoryPush,
+            enable_mesi: true,
+            enable_trust: true,
+            trust: TrustConfig::default(),
+            enable_2hop: true,
+            eager_local_engine: false,
+            local_engine_budget_bytes: 4096,
+            agent_l1_capacity: 48,
+            tombstone_capacity: 256,
+            gossip_fanout: 4,
+            gossip_batch_size: 4,
+            retraction_fanout: 6,
+            query_sim_thresh: 0.30,
+            seed: 0x5E45_E001_2026_0100,
+        }
+    }
+}
+
+/// Errors returned by [`SenseMesh`] mutation APIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeshError {
+    UnknownAgent(AgentId),
+    NotOwner {
+        fact_key: FactKey,
+        requester: AgentId,
+    },
+    FactNotFound(FactKey),
+    InvalidGroupId(u16),
+}
+
+impl fmt::Display for MeshError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownAgent(id) => write!(f, "unknown agent {id}"),
+            Self::NotOwner {
+                fact_key,
+                requester,
+            } => write!(f, "agent {requester} does not own {fact_key}"),
+            Self::FactNotFound(k) => write!(f, "fact {k} not found"),
+            Self::InvalidGroupId(g) => write!(f, "invalid reserved group id {g}"),
+        }
+    }
+}
+
+impl std::error::Error for MeshError {}
+
+/// Outcome of writing or superseding a fact in [`SenseMesh`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteResult {
+    pub fact_key: FactKey,
+    pub epoch: u64,
+    pub scope: Scope,
+    pub invalidated_agents: usize,
+    pub auto_superseded: Vec<String>,
+}
+
+/// Outcome of retracting a fact in [`SenseMesh`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetractResult {
+    pub fact_key: FactKey,
+    pub tombstone_epoch: u64,
+    pub invalidated_agents: usize,
+}
+
+/// A single recall result returned by [`SenseMesh::query_agent`].
+#[derive(Debug, Clone)]
+pub struct MeshQueryHit {
+    pub fact_key: FactKey,
+    pub epoch: u64,
+    pub origin: AgentId,
+    pub scope: Scope,
+    pub mesi_state: MesiState,
+    pub score: f32,
+    pub payload: Arc<str>,
+    pub via_2hop: bool,
+}
+
+/// Telemetry counters for a single gossip tick.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TickReport {
+    pub tick: u64,
+    pub envelopes_sent: u64,
+    pub envelopes_accepted: u64,
+    pub retractions_propagated: u64,
+    pub trust_evictions: u64,
+    pub scope_blocks: u64,
+    pub stale_drops: u64,
+}
+
+/// Aggregate health and resource snapshot for [`SenseMesh`].
+#[derive(Debug, Clone)]
+pub struct MeshStats {
+    pub agent_count: usize,
+    pub tick: u64,
+    pub directory_lines: usize,
+    pub shared_payloads: usize,
+    pub total_live_slots: usize,
+    pub total_envelopes_sent: u64,
+    pub total_envelopes_accepted: u64,
+    pub total_mesi_invalidations: u64,
+    pub total_stale_drops: u64,
+    pub total_trust_evictions: u64,
+    pub total_ste_updates: u64,
+    pub quarantined_peer_links: usize,
+    pub scope_audit: ScopeAudit,
+    pub envelope_bytes: usize,
+    pub approx_ram_bytes: usize,
+    pub simd_backend: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AgentSlot {
+    env: GossipEnvelope,
+    relay: AgentId,
+    corroborations: u8,
+    last_tick: u32,
+}
+
+#[derive(Debug, Clone)]
+struct PrivateEntry {
+    fact_key: FactKey,
+    epoch: u64,
+    bit_key: [u8; BIT_KEY_BYTES],
+    payload: Arc<str>,
+}
+
+#[derive(Debug, Clone)]
+struct StoredFact {
+    payload: Arc<str>,
+    origin: AgentId,
+    scope: Scope,
+    #[allow(dead_code)]
+    bit_key: [u8; BIT_KEY_BYTES],
+}
+
+/// Content-addressed shared payload store for non-Private facts (stored once, fetched lazily).
+#[derive(Debug, Clone, Default)]
+struct PayloadStore {
+    records: HashMap<(u64, u64), StoredFact>,
+}
+
+impl PayloadStore {
+    fn insert(&mut self, key: FactKey, epoch: u64, fact: StoredFact) {
+        if fact.scope == Scope::Private {
+            // Hard invariant: Private facts never enter shared storage.
+            return;
+        }
+        self.records.insert((key.0, epoch), fact);
+    }
+
+    fn fetch(
+        &self,
+        reader: &AgentIdentity,
+        key: FactKey,
+        epoch: u64,
+        audit: &mut ScopeAudit,
+    ) -> Option<Arc<str>> {
+        let rec = self.records.get(&(key.0, epoch))?;
+        if !ScopePolicy::can_read(reader, rec.origin, rec.scope) {
+            audit.blocked_payload_fetches = audit.blocked_payload_fetches.saturating_add(1);
+            return None;
+        }
+        Some(Arc::clone(&rec.payload))
+    }
+
+    fn approx_bytes(&self) -> usize {
+        self.records
+            .values()
+            .map(|r| 32 + core::mem::size_of::<StoredFact>() + r.payload.len())
+            .sum()
+    }
+}
+
+/// Shared 2-hop associative entity graph backed by `sense_core::MicroGraph`.
+#[derive(Debug, Clone, Default)]
+struct SharedMicroGraph {
+    graph: MicroGraph,
+    next_doc_id: u32,
+    key_to_doc: HashMap<(u64, u64), u32>,
+    doc_to_meta: HashMap<u32, (FactKey, u64, AgentId, Scope)>,
+    scratch: Vec<(u32, f32)>,
+}
+
+impl SharedMicroGraph {
+    fn new() -> Self {
+        Self {
+            graph: MicroGraph::new(),
+            next_doc_id: 1,
+            key_to_doc: HashMap::new(),
+            doc_to_meta: HashMap::new(),
+            scratch: Vec::with_capacity(16),
+        }
+    }
+
+    fn upsert(&mut self, key: FactKey, epoch: u64, origin: AgentId, scope: Scope, text: &str) {
+        if scope == Scope::Private || text.is_empty() {
+            return;
+        }
+        let doc_id = if let Some(&existing) = self.key_to_doc.get(&(key.0, epoch)) {
+            existing
+        } else {
+            let id = self.next_doc_id;
+            self.next_doc_id = self.next_doc_id.wrapping_add(1).max(1);
+            self.key_to_doc.insert((key.0, epoch), id);
+            self.doc_to_meta.insert(id, (key, epoch, origin, scope));
+            id
+        };
+        self.graph.upsert(doc_id, text);
+    }
+
+    fn remove(&mut self, key: FactKey, epoch: u64) {
+        if let Some(doc_id) = self.key_to_doc.remove(&(key.0, epoch)) {
+            self.doc_to_meta.remove(&doc_id);
+            self.graph.remove(doc_id);
+        }
+    }
+
+    fn doc_id_of(&self, key: FactKey, epoch: u64) -> Option<u32> {
+        self.key_to_doc.get(&(key.0, epoch)).copied()
+    }
+
+    fn expand(
+        &mut self,
+        anchors: &[(u32, f32)],
+        top_out: usize,
+    ) -> Vec<(FactKey, u64, AgentId, Scope, f32)> {
+        self.scratch.clear();
+        self.graph.expand_2hop(anchors, 0.15, top_out, &mut self.scratch);
+        let mut out = Vec::with_capacity(self.scratch.len());
+        for &(doc_id, score) in &self.scratch {
+            if let Some(&(fk, ep, orig, scope)) = self.doc_to_meta.get(&doc_id) {
+                out.push((fk, ep, orig, scope, score));
+            }
+        }
+        out
+    }
+
+    fn approx_bytes(&self) -> usize {
+        self.graph.approx_bytes() + self.key_to_doc.len() * 24 + self.doc_to_meta.len() * 32
+    }
+}
+
+/// Per-agent memory state: bounded L1 40B BitPointer cache, tombstones, online STE trust,
+/// bounded peer list, and private `SenseCoreEngine`.
+#[derive(Debug, Clone)]
+struct AgentNode {
+    identity: AgentIdentity,
+    slots: Vec<AgentSlot>,
+    private_entries: Vec<PrivateEntry>,
+    tombstones: TombstoneTable,
+    retraction_outbox: Vec<GossipEnvelope>,
+    neighbors: Vec<AgentId>,
+    trust: TrustController,
+    local_engine: Option<Box<SenseCoreEngine>>,
+    gossip_cursor: usize,
+    next_private_epoch: u64,
+}
+
+impl AgentNode {
+    fn new(identity: AgentIdentity, cfg: &MeshConfig) -> Self {
+        let mut trust_cfg = cfg.trust;
+        trust_cfg.enabled = cfg.enable_trust;
+        let local_engine = if cfg.eager_local_engine {
+            Some(Box::new(make_local_sense_engine(cfg.local_engine_budget_bytes)))
+        } else {
+            None
+        };
+        Self {
+            identity,
+            slots: Vec::new(),
+            private_entries: Vec::new(),
+            tombstones: TombstoneTable::new(cfg.tombstone_capacity),
+            retraction_outbox: Vec::new(),
+            neighbors: Vec::new(),
+            trust: TrustController::new(trust_cfg),
+            local_engine,
+            gossip_cursor: 0,
+            next_private_epoch: 1,
+        }
+    }
+
+    fn ensure_local_engine(&mut self, budget_bytes: usize) -> &mut SenseCoreEngine {
+        self.local_engine
+            .get_or_insert_with(|| Box::new(make_local_sense_engine(budget_bytes)))
+    }
+
+    fn insert_slot(&mut self, slot: AgentSlot, capacity: usize) {
+        if let Some(existing) = self
+            .slots
+            .iter_mut()
+            .find(|s| s.env.fact_key == slot.env.fact_key)
+        {
+            if slot.env.epoch > existing.env.epoch {
+                *existing = slot;
+            } else if slot.env.epoch == existing.env.epoch && slot.relay != existing.relay {
+                existing.corroborations = existing.corroborations.saturating_add(1);
+                existing.env.mark_corroborated();
+                existing.last_tick = slot.last_tick;
+            }
+            return;
+        }
+        if self.slots.len() >= capacity.max(1) {
+            // Evict uncorroborated oldest shared slots before corroborated or owned slots.
+            let mut victim_idx = 0usize;
+            let mut victim_key = (true, true, u32::MAX);
+            for (idx, s) in self.slots.iter().enumerate() {
+                let is_owned = s.env.origin() == self.identity.id;
+                let is_corrob = s.corroborations >= 2;
+                let key = (is_owned, is_corrob, s.last_tick);
+                if key < victim_key {
+                    victim_key = key;
+                    victim_idx = idx;
+                }
+            }
+            self.slots.swap_remove(victim_idx);
+        }
+        self.slots.push(slot);
+    }
+
+    /// Apply a MESI invalidation to this agent's L1 cache and tombstone table.
+    /// Returns `Some(evicted_slot)` if a live slot was invalidated.
+    fn apply_invalidation(&mut self, key: FactKey, tomb_epoch: u64) -> Option<AgentSlot> {
+        self.tombstones.record(key, tomb_epoch);
+        if let Some(pos) = self
+            .slots
+            .iter()
+            .position(|s| s.env.fact_key == key.0 && s.env.epoch <= tomb_epoch)
+        {
+            let mut evicted = self.slots.swap_remove(pos);
+            evicted.env.set_mesi_state(MesiState::Invalid);
+            if let Some(ref mut eng) = self.local_engine {
+                let fid = format!("{:016x}", key.0);
+                let _ = eng.delete(&fid);
+            }
+            return Some(evicted);
+        }
+        None
+    }
+
+    fn queue_retraction(&mut self, env: GossipEnvelope) {
+        if let Some(existing) = self
+            .retraction_outbox
+            .iter_mut()
+            .find(|e| e.fact_key == env.fact_key)
+        {
+            if env.epoch > existing.epoch {
+                *existing = env;
+            }
+            return;
+        }
+        if self.retraction_outbox.len() >= 32 {
+            self.retraction_outbox.remove(0);
+        }
+        self.retraction_outbox.push(env);
+    }
+
+    fn approx_bytes(&self) -> usize {
+        let slots_b = self.slots.capacity() * core::mem::size_of::<AgentSlot>();
+        let priv_b: usize = self
+            .private_entries
+            .iter()
+            .map(|p| core::mem::size_of::<PrivateEntry>() + p.payload.len())
+            .sum();
+        let outbox_b = self.retraction_outbox.capacity() * ENVELOPE_BYTES;
+        let nb_b = self.neighbors.capacity() * core::mem::size_of::<AgentId>();
+        let eng_b = self
+            .local_engine
+            .as_ref()
+            .map_or(0, |e| e.used_bytes() + 4096);
+        core::mem::size_of::<Self>()
+            + slots_b
+            + priv_b
+            + self.tombstones.approx_bytes()
+            + outbox_b
+            + nb_b
+            + self.trust.approx_bytes()
+            + eng_b
+    }
+}
+
+fn make_local_sense_engine(budget_bytes: usize) -> SenseCoreEngine {
+    let cfg = SenseConfig {
+        budget_bytes: budget_bytes.max(512),
+        d_k: KEY_DIM,
+        codec: Codec::Ternary158Bit,
+        sim_thresh: 0.25,
+        lock_thresh: 0.25,
+        ..SenseConfig::default()
+    };
+    SenseCoreEngine::new(cfg, None)
+}
+
+/// Coherent 1.58-bit swarm memory fabric for 1..10,000+ agents on a single CPU.
+#[derive(Debug, Clone)]
+pub struct SenseMesh {
+    cfg: MeshConfig,
+    agents: Vec<AgentNode>,
+    directory: FactDirectory,
+    payloads: PayloadStore,
+    graph: SharedMicroGraph,
+    rng: DeterministicRng,
+    tick: u64,
+    subset_cursor: usize,
+    total_envelopes_sent: u64,
+    total_envelopes_accepted: u64,
+    total_stale_drops: u64,
+    scope_audit: ScopeAudit,
+}
+
+impl SenseMesh {
+    pub fn new(cfg: MeshConfig) -> Self {
+        let rng = DeterministicRng::new(cfg.seed);
+        Self {
+            cfg,
+            agents: Vec::new(),
+            directory: FactDirectory::new(),
+            payloads: PayloadStore::default(),
+            graph: SharedMicroGraph::new(),
+            rng,
+            tick: 0,
+            subset_cursor: 0,
+            total_envelopes_sent: 0,
+            total_envelopes_accepted: 0,
+            total_stale_drops: 0,
+            scope_audit: ScopeAudit::default(),
+        }
+    }
+
+    #[inline]
+    pub fn config(&self) -> &MeshConfig {
+        &self.cfg
+    }
+
+    #[inline]
+    pub fn agent_count(&self) -> usize {
+        self.agents.len()
+    }
+
+    #[inline]
+    pub fn current_tick(&self) -> u64 {
+        self.tick
+    }
+
+    /// Register a new agent belonging to `primary_group` and return its [`AgentId`].
+    pub fn add_agent(&mut self, primary_group: GroupId) -> Result<AgentId, MeshError> {
+        if primary_group.0 > GroupId::MAX_VALID {
+            return Err(MeshError::InvalidGroupId(primary_group.0));
+        }
+        let id = AgentId(self.agents.len() as u32);
+        let identity = AgentIdentity::new(id, primary_group);
+        self.agents.push(AgentNode::new(identity, &self.cfg));
+        Ok(id)
+    }
+
+    /// Register a new agent with both primary and secondary group memberships.
+    pub fn add_agent_with_groups(
+        &mut self,
+        primary_group: GroupId,
+        extra_groups: &[GroupId],
+    ) -> Result<AgentId, MeshError> {
+        if primary_group.0 > GroupId::MAX_VALID {
+            return Err(MeshError::InvalidGroupId(primary_group.0));
+        }
+        let id = AgentId(self.agents.len() as u32);
+        let identity = AgentIdentity::new(id, primary_group).with_extra_groups(extra_groups);
+        self.agents.push(AgentNode::new(identity, &self.cfg));
+        Ok(id)
+    }
+
+    /// Add an undirected peer link between agents `a` and `b`.
+    pub fn connect_peers(&mut self, a: AgentId, b: AgentId) -> Result<(), MeshError> {
+        let ai = a.0 as usize;
+        let bi = b.0 as usize;
+        if ai >= self.agents.len() {
+            return Err(MeshError::UnknownAgent(a));
+        }
+        if bi >= self.agents.len() {
+            return Err(MeshError::UnknownAgent(b));
+        }
+        if ai == bi {
+            return Ok(());
+        }
+        if !self.agents[ai].neighbors.contains(&b) {
+            self.agents[ai].neighbors.push(b);
+        }
+        if !self.agents[bi].neighbors.contains(&a) {
+            self.agents[bi].neighbors.push(a);
+        }
+        Ok(())
+    }
+
+    /// Build a deterministic `O(N * degree)` small-world topology combining intra-group rings
+    /// with random intra-group and cross-group shortcut bridges.
+    pub fn build_small_world_topology(&mut self, intra_degree: usize, cross_degree: usize) {
+        let n = self.agents.len();
+        if n < 2 {
+            return;
+        }
+        let mut by_group: BTreeMap<GroupId, Vec<AgentId>> = BTreeMap::new();
+        for a in &self.agents {
+            by_group
+                .entry(a.identity.primary_group)
+                .or_default()
+                .push(a.identity.id);
+        }
+
+        // 1. Deterministic intra-group ring + random intra-group chords
+        for members in by_group.values() {
+            let m = members.len();
+            if m < 2 {
+                continue;
+            }
+            for (idx, &aid) in members.iter().enumerate() {
+                let next = members[(idx + 1) % m];
+                let _ = self.connect_peers(aid, next);
+                if m > 3 {
+                    let skip = members[(idx + 2) % m];
+                    let _ = self.connect_peers(aid, skip);
+                }
+                let extra = intra_degree.saturating_sub(2);
+                for _ in 0..extra {
+                    let pick = members[self.rng.next_usize(m)];
+                    let _ = self.connect_peers(aid, pick);
+                }
+            }
+        }
+
+        // 2. Small-world cross-group shortcut bridges
+        if cross_degree > 0 {
+            for i in 0..n {
+                let aid = AgentId(i as u32);
+                for _ in 0..cross_degree {
+                    let j = self.rng.next_usize(n);
+                    if j != i {
+                        let _ = self.connect_peers(aid, AgentId(j as u32));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Author a new fact (or update an owned fact) under the specified privacy [`Scope`].
+    pub fn write(
+        &mut self,
+        author: AgentId,
+        fact_key: FactKey,
+        scope: Scope,
+        key_vec: &[f32],
+        payload: impl Into<Arc<str>>,
+    ) -> Result<WriteResult, MeshError> {
+        let ai = author.0 as usize;
+        if ai >= self.agents.len() {
+            return Err(MeshError::UnknownAgent(author));
+        }
+        if let Scope::Group(g) = scope
+            && (g.0 > GroupId::MAX_VALID || !self.agents[ai].identity.is_member(g))
+        {
+            return Err(MeshError::InvalidGroupId(g.0));
+        }
+
+        let payload_arc: Arc<str> = payload.into();
+        let clean_vec = sanitize_key_vec(key_vec);
+        let bit_key = encode_bit_key(&clean_vec);
+
+        // Private scope: confined strictly to the author's local SenseCoreEngine and private list.
+        if scope == Scope::Private {
+            let step = self.tick.max(1);
+            let budget = self.cfg.local_engine_budget_bytes;
+            let node = &mut self.agents[ai];
+            let epoch = node.next_private_epoch;
+            node.next_private_epoch = node.next_private_epoch.saturating_add(1);
+
+            let fid = format!("priv:{:016x}:{epoch}", fact_key.0);
+            let eng = node.ensure_local_engine(budget);
+            let (_, _, auto_sup, _) = eng.write_bitemporal(
+                fid,
+                step,
+                SourceType::Irreversible,
+                f32::INFINITY,
+                &clean_vec,
+                &[0.0f32; 76],
+                payload_arc.to_string(),
+                format!("agent:{}", author.0),
+                true,
+                None,
+            );
+
+            if let Some(entry) = node
+                .private_entries
+                .iter_mut()
+                .find(|p| p.fact_key == fact_key)
+            {
+                entry.epoch = epoch;
+                entry.bit_key = bit_key;
+                entry.payload = payload_arc;
+            } else {
+                node.private_entries.push(PrivateEntry {
+                    fact_key,
+                    epoch,
+                    bit_key,
+                    payload: payload_arc,
+                });
+            }
+            return Ok(WriteResult {
+                fact_key,
+                epoch,
+                scope: Scope::Private,
+                invalidated_agents: 0,
+                auto_superseded: auto_sup,
+            });
+        }
+
+        // Shared (Group / Public) write registered in the MESI directory.
+        let prev_epoch = self.directory.get(fact_key).map(|l| l.current_epoch);
+        let Some((epoch, stale_sharers)) = self.directory.register_write(fact_key, author, scope)
+        else {
+            return Err(MeshError::NotOwner {
+                fact_key,
+                requester: author,
+            });
+        };
+        let is_supersede = epoch > 1;
+
+        if let Some(old_ep) = prev_epoch {
+            self.graph.remove(fact_key, old_ep);
+        }
+
+        self.payloads.insert(
+            fact_key,
+            epoch,
+            StoredFact {
+                payload: Arc::clone(&payload_arc),
+                origin: author,
+                scope,
+                bit_key,
+            },
+        );
+        if self.cfg.enable_2hop {
+            self.graph
+                .upsert(fact_key, epoch, author, scope, &payload_arc);
+        }
+
+        // MESI invalidation on supersede
+        let mut invalidated_agents = 0usize;
+        if is_supersede && self.cfg.enable_mesi {
+            let old_tomb = epoch.saturating_sub(1);
+            match self.cfg.coherence_mode {
+                CoherenceMode::DirectoryPush => {
+                    for sharer in stale_sharers {
+                        let si = sharer.0 as usize;
+                        if si < self.agents.len()
+                            && self.agents[si]
+                                .apply_invalidation(fact_key, old_tomb)
+                                .is_some()
+                        {
+                            invalidated_agents += 1;
+                        }
+                    }
+                    // Also push one retraction envelope for any peer that received in-flight gossip.
+                    let retr = GossipEnvelope::new_retraction(fact_key, old_tomb, author, scope);
+                    self.agents[ai].queue_retraction(retr);
+                }
+                CoherenceMode::GossipRetraction => {
+                    let retr = GossipEnvelope::new_retraction(fact_key, old_tomb, author, scope);
+                    self.agents[ai].tombstones.record(fact_key, old_tomb);
+                    self.agents[ai].queue_retraction(retr);
+                }
+            }
+        }
+
+        let env = GossipEnvelope::new_fact(
+            fact_key,
+            epoch,
+            bit_key,
+            author,
+            scope,
+            if is_supersede {
+                MesiState::Modified
+            } else {
+                MesiState::Exclusive
+            },
+            is_supersede,
+        );
+        let tick_u32 = self.tick as u32;
+        self.agents[ai].insert_slot(
+            AgentSlot {
+                env,
+                relay: author,
+                corroborations: 1,
+                last_tick: tick_u32,
+            },
+            self.cfg.agent_l1_capacity,
+        );
+
+        let mut auto_superseded = Vec::new();
+        if self.cfg.eager_local_engine {
+            let budget = self.cfg.local_engine_budget_bytes;
+            let step = self.tick.max(1);
+            let eng = self.agents[ai].ensure_local_engine(budget);
+            let fid = format!("{:016x}", fact_key.0);
+            let (_, _, sup, _) = eng.write_bitemporal(
+                fid,
+                step,
+                SourceType::Irreversible,
+                f32::INFINITY,
+                &clean_vec,
+                &[0.0f32; 76],
+                payload_arc.to_string(),
+                format!("agent:{}", author.0),
+                true,
+                None,
+            );
+            auto_superseded = sup;
+        }
+
+        Ok(WriteResult {
+            fact_key,
+            epoch,
+            scope,
+            invalidated_agents,
+            auto_superseded,
+        })
+    }
+
+    /// Supersede an owned fact with a newer epoch, invalidating stale copies across the mesh.
+    pub fn supersede(
+        &mut self,
+        author: AgentId,
+        fact_key: FactKey,
+        new_key_vec: &[f32],
+        new_payload: impl Into<Arc<str>>,
+    ) -> Result<WriteResult, MeshError> {
+        let Some(line) = self.directory.get(fact_key) else {
+            return Err(MeshError::FactNotFound(fact_key));
+        };
+        if line.owner != author {
+            return Err(MeshError::NotOwner {
+                fact_key,
+                requester: author,
+            });
+        }
+        let scope = line.scope;
+        self.write(author, fact_key, scope, new_key_vec, new_payload)
+    }
+
+    /// Retract an owned fact and propagate MESI invalidation across the swarm.
+    pub fn retract(
+        &mut self,
+        author: AgentId,
+        fact_key: FactKey,
+    ) -> Result<RetractResult, MeshError> {
+        let ai = author.0 as usize;
+        if ai >= self.agents.len() {
+            return Err(MeshError::UnknownAgent(author));
+        }
+        let prev_epoch = self.directory.get(fact_key).map(|l| l.current_epoch);
+        let Some((tomb_epoch, scope, affected)) = self.directory.retract(fact_key, author) else {
+            return Err(if prev_epoch.is_some() {
+                MeshError::NotOwner {
+                    fact_key,
+                    requester: author,
+                }
+            } else {
+                MeshError::FactNotFound(fact_key)
+            });
+        };
+
+        if let Some(old_ep) = prev_epoch {
+            self.graph.remove(fact_key, old_ep);
+        }
+
+        let retr_env = GossipEnvelope::new_retraction(fact_key, tomb_epoch, author, scope);
+        let mut invalidated_agents = 0usize;
+
+        if self.cfg.enable_mesi {
+            match self.cfg.coherence_mode {
+                CoherenceMode::DirectoryPush => {
+                    for agent_id in affected {
+                        let idx = agent_id.0 as usize;
+                        if idx < self.agents.len()
+                            && self.agents[idx]
+                                .apply_invalidation(fact_key, tomb_epoch)
+                                .is_some()
+                        {
+                            invalidated_agents += 1;
+                        }
+                    }
+                    // Guarantee author itself is invalidated and queues one backup retraction.
+                    self.agents[ai].apply_invalidation(fact_key, tomb_epoch);
+                    self.agents[ai].queue_retraction(retr_env);
+                }
+                CoherenceMode::GossipRetraction => {
+                    if self.agents[ai]
+                        .apply_invalidation(fact_key, tomb_epoch)
+                        .is_some()
+                    {
+                        invalidated_agents += 1;
+                    }
+                    self.agents[ai].queue_retraction(retr_env);
+                }
+            }
+        } else {
+            // Legacy naive gossip mode (MESI disabled): only the author drops its local copy.
+            if let Some(pos) = self.agents[ai]
+                .slots
+                .iter()
+                .position(|s| s.env.fact_key == fact_key.0)
+            {
+                self.agents[ai].slots.swap_remove(pos);
+                invalidated_agents = 1;
+            }
+        }
+
+        Ok(RetractResult {
+            fact_key,
+            tombstone_epoch: tomb_epoch,
+            invalidated_agents,
+        })
+    }
+
+    /// Inject an unverified or spoofed claim from a Byzantine/hallucinating agent directly into
+    /// its local gossip cache (bypassing directory ownership checks, modeling a rogue node).
+    pub fn inject_byzantine_claim(
+        &mut self,
+        attacker: AgentId,
+        fact_key: FactKey,
+        scope: Scope,
+        fake_key_vec: &[f32],
+        fake_payload: impl Into<Arc<str>>,
+        epoch: u64,
+    ) -> Result<(), MeshError> {
+        let ai = attacker.0 as usize;
+        if ai >= self.agents.len() {
+            return Err(MeshError::UnknownAgent(attacker));
+        }
+        if scope == Scope::Private {
+            return Ok(());
+        }
+        let clean = sanitize_key_vec(fake_key_vec);
+        let bit_key = encode_bit_key(&clean);
+        let payload_arc: Arc<str> = fake_payload.into();
+        self.payloads.insert(
+            fact_key,
+            epoch,
+            StoredFact {
+                payload: payload_arc,
+                origin: attacker,
+                scope,
+                bit_key,
+            },
+        );
+        let env = GossipEnvelope::new_fact(
+            fact_key,
+            epoch,
+            bit_key,
+            attacker,
+            scope,
+            MesiState::Shared,
+            false,
+        );
+        let tick_u32 = self.tick as u32;
+        self.agents[ai].insert_slot(
+            AgentSlot {
+                env,
+                relay: attacker,
+                corroborations: 0,
+                last_tick: tick_u32,
+            },
+            self.cfg.agent_l1_capacity,
+        );
+        Ok(())
+    }
+
+    /// Strictly causal post-acceptance verification feedback for an agent (for example after
+    /// running a tool/test/sensor check against a cached fact).
+    ///
+    /// When `is_valid == false`, the agent removes the bad slot, records a local tombstone,
+    /// and updates its local 1.58-bit STE trust controller against the origin/relay peer.
+    pub fn report_verification(
+        &mut self,
+        agent: AgentId,
+        fact_key: FactKey,
+        epoch: u64,
+        is_valid: bool,
+    ) -> Result<bool, MeshError> {
+        let ai = agent.0 as usize;
+        if ai >= self.agents.len() {
+            return Err(MeshError::UnknownAgent(agent));
+        }
+        let tick_u32 = self.tick as u32;
+        let found_pos = self.agents[ai]
+            .slots
+            .iter()
+            .position(|s| s.env.fact_key == fact_key.0 && s.env.epoch == epoch);
+
+        let Some(pos) = found_pos else {
+            return Ok(false);
+        };
+        let slot = self.agents[ai].slots[pos];
+        let origin = slot.env.origin();
+        let relay = if slot.relay == agent {
+            None
+        } else {
+            Some(slot.relay)
+        };
+        let scope = slot.env.scope().unwrap_or(Scope::Public);
+
+        if origin != agent {
+            self.agents[ai].trust.record_causal_feedback(
+                origin,
+                relay,
+                &slot.env.bit_key,
+                slot.env.hop_count,
+                scope,
+                is_valid,
+                if is_valid { 0.8 } else { 1.6 },
+                tick_u32,
+            );
+        }
+
+        if !is_valid {
+            self.agents[ai].slots.swap_remove(pos);
+            if self.cfg.enable_mesi {
+                self.agents[ai].tombstones.record(fact_key, epoch);
+                if self.cfg.enable_trust {
+                    // Propagate a 40-byte causal immune retraction carrying the refuted BitPointer
+                    // signature (0 extra wire bytes) so neighbors evict and adapt their STE filters.
+                    let retr = GossipEnvelope::new_retraction_with_key(
+                        fact_key,
+                        epoch,
+                        origin,
+                        scope,
+                        slot.env.bit_key,
+                    );
+                    self.agents[ai].queue_retraction(retr);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Run one full O(N * fanout) gossip + MESI retraction + anti-entropy tick across all agents.
+    pub fn tick_gossip(&mut self) -> TickReport {
+        let n = self.agents.len();
+        self.tick_gossip_subset(n)
+    }
+
+    /// Run a bounded-latency gossip tick over at most `max_agents` agents (round-robin slice).
+    pub fn tick_gossip_subset(&mut self, max_agents: usize) -> TickReport {
+        self.tick = self.tick.saturating_add(1);
+        let n = self.agents.len();
+        if n == 0 || max_agents == 0 {
+            return TickReport {
+                tick: self.tick,
+                ..TickReport::default()
+            };
+        }
+
+        let count = max_agents.min(n);
+        let mut report = TickReport {
+            tick: self.tick,
+            ..TickReport::default()
+        };
+        let fanout = self.cfg.gossip_fanout.max(1);
+        let batch_size = self.cfg.gossip_batch_size.max(1);
+        let retr_fanout = self.cfg.retraction_fanout.max(1);
+
+        // Stack-reused buffers to keep per-tick heap allocations near zero.
+        let mut send_buf: Vec<GossipEnvelope> = Vec::with_capacity(batch_size);
+        let mut retr_buf: Vec<GossipEnvelope> = Vec::with_capacity(8);
+        let mut peers_buf: Vec<AgentId> = Vec::with_capacity(retr_fanout.max(fanout));
+
+        for _ in 0..count {
+            let ai = self.subset_cursor % n;
+            self.subset_cursor = (self.subset_cursor + 1) % n;
+
+            let n_neighbors = self.agents[ai].neighbors.len();
+            if n_neighbors == 0 {
+                continue;
+            }
+            let sender_id = self.agents[ai].identity.id;
+
+            // Phase 1: High-priority MESI retraction propagation (epidemic invalidation).
+            retr_buf.clear();
+            if self.cfg.enable_mesi && !self.agents[ai].retraction_outbox.is_empty() {
+                let take_n = self.agents[ai].retraction_outbox.len().min(6);
+                for _ in 0..take_n {
+                    if let Some(env) = self.agents[ai].retraction_outbox.pop() {
+                        retr_buf.push(env);
+                    }
+                }
+                if !retr_buf.is_empty() {
+                    peers_buf.clear();
+                    let pcount = retr_fanout.min(n_neighbors);
+                    for _ in 0..pcount {
+                        let pick = self.agents[ai].neighbors[self.rng.next_usize(n_neighbors)];
+                        peers_buf.push(pick);
+                    }
+                    for &peer_id in &peers_buf {
+                        for &retr_env in &retr_buf {
+                            self.deliver_envelope(sender_id, peer_id, retr_env, &mut report);
+                        }
+                    }
+                }
+            }
+
+            // Phase 2: Bounded 40-byte BitPointer gossip exchange.
+            let n_slots = self.agents[ai].slots.len();
+            if n_slots == 0 {
+                continue;
+            }
+            send_buf.clear();
+            let take_s = batch_size.min(n_slots);
+            let mut cursor = self.agents[ai].gossip_cursor % n_slots;
+            for _ in 0..take_s {
+                let env = self.agents[ai].slots[cursor].env;
+                if env.mesi_state().is_valid() {
+                    send_buf.push(env);
+                }
+                cursor = (cursor + 1) % n_slots;
+            }
+            self.agents[ai].gossip_cursor = cursor;
+            if send_buf.is_empty() {
+                continue;
+            }
+
+            peers_buf.clear();
+            let pcount = fanout.min(n_neighbors);
+            for _ in 0..pcount {
+                let pick = self.agents[ai].neighbors[self.rng.next_usize(n_neighbors)];
+                peers_buf.push(pick);
+            }
+            for &peer_id in &peers_buf {
+                for &env in &send_buf {
+                    let wire_env = env.forwarded();
+                    self.deliver_envelope(sender_id, peer_id, wire_env, &mut report);
+                }
+            }
+        }
+
+        self.total_envelopes_sent = self
+            .total_envelopes_sent
+            .saturating_add(report.envelopes_sent);
+        self.total_envelopes_accepted = self
+            .total_envelopes_accepted
+            .saturating_add(report.envelopes_accepted);
+        self.total_stale_drops = self.total_stale_drops.saturating_add(report.stale_drops);
+        report
+    }
+
+    fn deliver_envelope(
+        &mut self,
+        sender: AgentId,
+        receiver: AgentId,
+        env: GossipEnvelope,
+        report: &mut TickReport,
+    ) {
+        let si = sender.0 as usize;
+        let ri = receiver.0 as usize;
+        if si >= self.agents.len() || ri >= self.agents.len() || si == ri {
+            return;
+        }
+        report.envelopes_sent = report.envelopes_sent.saturating_add(1);
+
+        // 1. Fail-closed Scope ACL gate (Private NEVER crosses; Group strictly contained).
+        let Some(scope) = env.scope() else {
+            self.scope_audit.blocked_gossip = self.scope_audit.blocked_gossip.saturating_add(1);
+            report.scope_blocks = report.scope_blocks.saturating_add(1);
+            return;
+        };
+        let allowed = ScopePolicy::can_gossip_to(
+            &self.agents[si].identity,
+            &self.agents[ri].identity,
+            env.origin(),
+            scope,
+        );
+        if !allowed {
+            self.scope_audit.blocked_gossip = self.scope_audit.blocked_gossip.saturating_add(1);
+            report.scope_blocks = report.scope_blocks.saturating_add(1);
+            return;
+        }
+
+        let fk = env.fact_key();
+        let tick_u32 = self.tick as u32;
+
+        // 2. MESI Retraction Envelope handling (epidemic invalidation + causal trust blame).
+        if env.is_retraction() {
+            if !self.cfg.enable_mesi {
+                return;
+            }
+            let advanced = self.agents[ri].tombstones.record(fk, env.epoch);
+            let evicted = self.agents[ri].apply_invalidation(fk, env.epoch);
+            let has_key_sig = env.bit_key.iter().any(|&b| b != 0);
+            if let Some(ev_slot) = evicted {
+                // Only blame origin on a peer-verified refutation (`has_key_sig`) or when a
+                // different origin spoofed an authoritative owner's line. Normal owner-initiated
+                // `supersede` / `retract` (`!has_key_sig && same origin`) never penalizes the owner.
+                let should_blame = has_key_sig || ev_slot.env.origin() != env.origin();
+                if should_blame && ev_slot.env.origin() != receiver {
+                    self.agents[ri].trust.record_causal_feedback(
+                        ev_slot.env.origin(),
+                        Some(ev_slot.relay),
+                        &ev_slot.env.bit_key,
+                        ev_slot.env.hop_count,
+                        scope,
+                        false,
+                        1.5,
+                        tick_u32,
+                    );
+                }
+            } else if advanced
+                && has_key_sig
+                && env.origin() != receiver
+                && self.agents[ri].trust.peer_score(sender) >= 0.55
+            {
+                // Causal immune antibody: trusted peer refuted `env.origin()` with `env.bit_key`.
+                // Quarantines the fabricating origin and applies a mild STE cluster nudge so
+                // mimicry attacks overlapping honest topics cannot cause false rejections.
+                self.agents[ri].trust.record_causal_feedback(
+                    env.origin(),
+                    None,
+                    &env.bit_key,
+                    env.hop_count,
+                    scope,
+                    false,
+                    0.25,
+                    tick_u32,
+                );
+            }
+            if advanced {
+                report.retractions_propagated = report.retractions_propagated.saturating_add(1);
+                if env.hop_count < 10 {
+                    let mut fwd = env;
+                    fwd.hop_count = fwd.hop_count.saturating_add(1);
+                    self.agents[ri].queue_retraction(fwd);
+                }
+            }
+            return;
+        }
+
+        // 3. Tombstone Dominance + Anti-Entropy Snoop Counter-Invalidation.
+        if self.cfg.enable_mesi
+            && let Some(tomb_ep) = self.agents[ri].tombstones.epoch_of(fk)
+            && env.epoch <= tomb_ep
+        {
+            report.stale_drops = report.stale_drops.saturating_add(1);
+            // Snoop counter-invalidation: push the tombstone back to the stale sender!
+            let snoop = GossipEnvelope::new_retraction(fk, tomb_ep, receiver, scope);
+            let sender_adv = self.agents[si].tombstones.record(fk, tomb_ep);
+            self.agents[si].apply_invalidation(fk, tomb_ep);
+            if sender_adv {
+                self.agents[si].queue_retraction(snoop);
+                report.retractions_propagated = report.retractions_propagated.saturating_add(1);
+            }
+            return;
+        }
+
+        // 4. Local conflict check & corroboration count for causal trust evaluation.
+        let mut corroborations = u8::from(env.is_corroborated());
+        let mut local_conflict = false;
+        let mut conflict_payload_check: Option<(u64, u64)> = None;
+
+        for slot in &self.agents[ri].slots {
+            if slot.env.fact_key == env.fact_key {
+                if slot.env.epoch == env.epoch && slot.env.origin == env.origin {
+                    if slot.relay != sender {
+                        corroborations = slot.corroborations.saturating_add(1);
+                    }
+                } else if slot.env.origin != env.origin {
+                    // Different agent claiming the same logical FactKey -> conflict!
+                    local_conflict = true;
+                    conflict_payload_check = Some((slot.env.fact_key, slot.env.epoch));
+                }
+            } else if slot.env.origin != env.origin {
+                let sim = score_bit_key_pair(&slot.env.bit_key, &env.bit_key);
+                if sim > 0.78 && slot.corroborations >= 1 {
+                    conflict_payload_check = Some((slot.env.fact_key, slot.env.epoch));
+                }
+            }
+        }
+
+        // Zero-LLM ChangeGuard lexical contradiction check when a near-duplicate conflict appears.
+        if let Some((old_fk, old_ep)) = conflict_payload_check
+            && let (Some(old_rec), Some(new_rec)) = (
+                self.payloads.records.get(&(old_fk, old_ep)),
+                self.payloads.records.get(&(env.fact_key, env.epoch)),
+            )
+        {
+            let rel = check_zero_llm_supersede(&old_rec.payload, &new_rec.payload, 0.80);
+            if matches!(rel, SupersedeRelation::Contradict) {
+                local_conflict = true;
+            }
+        }
+
+        // 5. Online 1.58-bit STE Trust Gate (EVICT poisoned/Byzantine envelopes before L1!).
+        let verdict = self.agents[ri].trust.evaluate_envelope(
+            &env,
+            sender,
+            corroborations,
+            local_conflict,
+            tick_u32,
+        );
+        if !verdict.accept {
+            report.trust_evictions = report.trust_evictions.saturating_add(1);
+            if local_conflict && env.origin() != receiver {
+                self.agents[ri].trust.record_causal_feedback(
+                    env.origin(),
+                    Some(sender),
+                    &env.bit_key,
+                    env.hop_count,
+                    scope,
+                    false,
+                    1.2,
+                    tick_u32,
+                );
+            }
+            return;
+        }
+
+        // 6. Admit envelope into receiver L1 cache and register sharer in MESI directory.
+        let mut admitted = env;
+        admitted.set_mesi_state(MesiState::Shared);
+        if corroborations >= 2 {
+            admitted.mark_corroborated();
+        }
+        self.agents[ri].insert_slot(
+            AgentSlot {
+                env: admitted,
+                relay: sender,
+                corroborations,
+                last_tick: tick_u32,
+            },
+            self.cfg.agent_l1_capacity,
+        );
+
+        if self.cfg.enable_mesi && self.cfg.coherence_mode == CoherenceMode::DirectoryPush {
+            self.directory.record_sharer(fk, env.epoch, receiver);
+        }
+        report.envelopes_accepted = report.envelopes_accepted.saturating_add(1);
+    }
+
+    /// Query an agent's memory using hardware-dispatched 1.58-bit `BitPointer` similarity,
+    /// fail-closed `ScopePolicy` enforcement, lazy payload resolution, and optional 2-hop graph recall.
+    pub fn query_agent(
+        &mut self,
+        agent: AgentId,
+        query_vec: &[f32],
+        top_k: usize,
+    ) -> Result<Vec<MeshQueryHit>, MeshError> {
+        let ai = agent.0 as usize;
+        if ai >= self.agents.len() {
+            return Err(MeshError::UnknownAgent(agent));
+        }
+        if top_k == 0 {
+            return Ok(Vec::new());
+        }
+
+        let qr = prepare_query_64(query_vec);
+        let thresh = self.cfg.query_sim_thresh;
+        let reader_identity = self.agents[ai].identity.clone();
+
+        let mut hits: Vec<MeshQueryHit> = Vec::with_capacity(top_k * 2);
+        let mut graph_anchors: Vec<(u32, f32)> = Vec::with_capacity(4);
+
+        // 1. Private L1 slots (strictly visible only to this agent).
+        for p in &self.agents[ai].private_entries {
+            let sc = score_bit_key(&p.bit_key, &qr);
+            if sc >= thresh {
+                hits.push(MeshQueryHit {
+                    fact_key: p.fact_key,
+                    epoch: p.epoch,
+                    origin: agent,
+                    scope: Scope::Private,
+                    mesi_state: MesiState::Exclusive,
+                    score: sc,
+                    payload: Arc::clone(&p.payload),
+                    via_2hop: false,
+                });
+            }
+        }
+
+        // 2. Resident valid shared/owned 40B BitPointer slots (with fail-closed scope + tombstone check).
+        for slot in &self.agents[ai].slots {
+            if !slot.env.mesi_state().is_valid() {
+                continue;
+            }
+            let fk = slot.env.fact_key();
+            if self.cfg.enable_mesi && self.agents[ai].tombstones.is_stale(fk, slot.env.epoch) {
+                continue;
+            }
+            let Some(scope) = slot.env.scope() else {
+                self.scope_audit.blocked_queries =
+                    self.scope_audit.blocked_queries.saturating_add(1);
+                continue;
+            };
+            if !ScopePolicy::can_read(&reader_identity, slot.env.origin(), scope) {
+                self.scope_audit.blocked_queries =
+                    self.scope_audit.blocked_queries.saturating_add(1);
+                continue;
+            }
+            let sc = slot.env.score_against(&qr);
+            if sc >= thresh
+                && let Some(payload) =
+                    self.payloads
+                        .fetch(&reader_identity, fk, slot.env.epoch, &mut self.scope_audit)
+            {
+                if self.cfg.enable_2hop
+                    && graph_anchors.len() < 4
+                    && let Some(doc_id) = self.graph.doc_id_of(fk, slot.env.epoch)
+                {
+                    graph_anchors.push((doc_id, sc));
+                }
+                hits.push(MeshQueryHit {
+                    fact_key: fk,
+                    epoch: slot.env.epoch,
+                    origin: slot.env.origin(),
+                    scope,
+                    mesi_state: slot.env.mesi_state(),
+                    score: sc,
+                    payload,
+                    via_2hop: false,
+                });
+            }
+        }
+
+        // 3. Optional 2-hop associative expansion via `sense_core::MicroGraph` (fail-closed ACL).
+        if self.cfg.enable_2hop && !graph_anchors.is_empty() {
+            let expanded = self.graph.expand(&graph_anchors, 3);
+            for (fk, ep, origin, scope, hop_score) in expanded {
+                if !ScopePolicy::can_traverse_2hop(&reader_identity, origin, scope) {
+                    self.scope_audit.blocked_2hop = self.scope_audit.blocked_2hop.saturating_add(1);
+                    continue;
+                }
+                if self.cfg.enable_mesi && self.agents[ai].tombstones.is_stale(fk, ep) {
+                    continue;
+                }
+                if hits.iter().any(|h| h.fact_key == fk) {
+                    continue;
+                }
+                // Check directory liveness so retracted lines never leak via 2-hop graph.
+                if let Some(line) = self.directory.get(fk)
+                    && (line.retracted || line.current_epoch != ep)
+                {
+                    continue;
+                }
+                if let Some(payload) =
+                    self.payloads
+                        .fetch(&reader_identity, fk, ep, &mut self.scope_audit)
+                {
+                    hits.push(MeshQueryHit {
+                        fact_key: fk,
+                        epoch: ep,
+                        origin,
+                        scope,
+                        mesi_state: MesiState::Shared,
+                        score: (hop_score * 0.5).clamp(0.05, 0.99),
+                        payload,
+                        via_2hop: true,
+                    });
+                }
+            }
+        }
+
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.epoch.cmp(&a.epoch))
+                .then_with(|| a.fact_key.cmp(&b.fact_key))
+        });
+        hits.truncate(top_k);
+        Ok(hits)
+    }
+
+    /// Inspect whether `agent` currently holds a live (non-Invalid, non-tombstoned) slot for `fact_key`.
+    pub fn agent_has_live_fact(&self, agent: AgentId, fact_key: FactKey) -> Option<(u64, AgentId)> {
+        let node = self.agents.get(agent.0 as usize)?;
+        if let Some(p) = node
+            .private_entries
+            .iter()
+            .find(|p| p.fact_key == fact_key)
+        {
+            return Some((p.epoch, agent));
+        }
+        for s in &node.slots {
+            if s.env.fact_key == fact_key.0 && s.env.mesi_state().is_valid() {
+                if self.cfg.enable_mesi && node.tombstones.is_stale(fact_key, s.env.epoch) {
+                    continue;
+                }
+                return Some((s.env.epoch, s.env.origin()));
+            }
+        }
+        None
+    }
+
+    /// Return the current peer trust score that `observer` assigns to `peer`.
+    pub fn peer_trust_score(&self, observer: AgentId, peer: AgentId) -> Option<f32> {
+        self.agents
+            .get(observer.0 as usize)
+            .map(|n| n.trust.peer_score(peer))
+    }
+
+    /// Return the identity of `agent`.
+    pub fn agent_identity(&self, agent: AgentId) -> Option<&AgentIdentity> {
+        self.agents.get(agent.0 as usize).map(|n| &n.identity)
+    }
+
+    /// Return all resident live `(fact_key, epoch, origin, scope)` slots on `agent`.
+    pub fn agent_live_slots(&self, agent: AgentId) -> Vec<(FactKey, u64, AgentId, Scope)> {
+        let Some(node) = self.agents.get(agent.0 as usize) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(node.slots.len() + node.private_entries.len());
+        for p in &node.private_entries {
+            out.push((p.fact_key, p.epoch, agent, Scope::Private));
+        }
+        for s in &node.slots {
+            if !s.env.mesi_state().is_valid() {
+                continue;
+            }
+            let fk = s.env.fact_key();
+            if self.cfg.enable_mesi && node.tombstones.is_stale(fk, s.env.epoch) {
+                continue;
+            }
+            if let Some(scope) = s.env.scope() {
+                out.push((fk, s.env.epoch, s.env.origin(), scope));
+            }
+        }
+        out
+    }
+
+    /// Return neighbor IDs of `agent`.
+    pub fn agent_neighbors(&self, agent: AgentId) -> &[AgentId] {
+        self.agents
+            .get(agent.0 as usize)
+            .map_or(&[], |n| n.neighbors.as_slice())
+    }
+
+    /// Toggle MESI coherence or trust immunity dynamically (useful for interactive demos).
+    pub fn set_runtime_modes(&mut self, enable_mesi: bool, enable_trust: bool) {
+        self.cfg.enable_mesi = enable_mesi;
+        self.cfg.enable_trust = enable_trust;
+        let mut tc = self.cfg.trust;
+        tc.enabled = enable_trust;
+        for a in &mut self.agents {
+            a.trust = TrustController::new(tc);
+        }
+    }
+
+    /// Collect aggregate statistics and approximate RAM footprint across the mesh.
+    pub fn stats(&self) -> MeshStats {
+        let mut total_live_slots = 0usize;
+        let mut total_trust_evictions = 0u64;
+        let mut total_ste_updates = 0u64;
+        let mut quarantined_peer_links = 0usize;
+        let mut agents_ram = 0usize;
+
+        for a in &self.agents {
+            total_live_slots += a.slots.len() + a.private_entries.len();
+            total_trust_evictions = total_trust_evictions.saturating_add(a.trust.total_evicted);
+            total_ste_updates = total_ste_updates.saturating_add(a.trust.total_ste_updates);
+            quarantined_peer_links += a.trust.quarantined_peer_count();
+            agents_ram += a.approx_bytes();
+        }
+
+        let approx_ram_bytes = agents_ram
+            + self.directory.approx_bytes()
+            + self.payloads.approx_bytes()
+            + self.graph.approx_bytes();
+
+        MeshStats {
+            agent_count: self.agents.len(),
+            tick: self.tick,
+            directory_lines: self.directory.line_count(),
+            shared_payloads: self.payloads.records.len(),
+            total_live_slots,
+            total_envelopes_sent: self.total_envelopes_sent,
+            total_envelopes_accepted: self.total_envelopes_accepted,
+            total_mesi_invalidations: self.directory.total_invalidations,
+            total_stale_drops: self.total_stale_drops,
+            total_trust_evictions,
+            total_ste_updates,
+            quarantined_peer_links,
+            scope_audit: self.scope_audit,
+            envelope_bytes: ENVELOPE_BYTES,
+            approx_ram_bytes,
+            simd_backend: simd::active_simd_backend(),
+        }
+    }
+}
