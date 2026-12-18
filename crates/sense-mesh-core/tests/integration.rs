@@ -1,0 +1,720 @@
+#![deny(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::HashSet;
+use std::sync::{Arc, RwLock};
+
+use sense_mesh_core::{
+    AgentId, CoherenceMode, DeterministicRng, ENVELOPE_BYTES, EnvelopeError, FactKey,
+    GossipEnvelope, GroupId, KEY_DIM, MeshConfig, MeshError, Scope, SenseMesh,
+};
+
+fn build_swarm(n_agents: usize, n_groups: usize, cfg: MeshConfig) -> SenseMesh {
+    let mut mesh = SenseMesh::new(cfg);
+    for i in 0..n_agents {
+        let g = GroupId((i % n_groups) as u16);
+        mesh.add_agent(g).unwrap();
+    }
+    mesh.build_small_world_topology(4, 2);
+    mesh
+}
+
+#[test]
+fn mesi_directory_push_retract_and_supersede_zero_stale() {
+    let cfg = MeshConfig {
+        coherence_mode: CoherenceMode::DirectoryPush,
+        seed: 101,
+        ..MeshConfig::default()
+    };
+    let mut mesh = build_swarm(120, 4, cfg);
+    let mut rng = DeterministicRng::new(101);
+    let v1 = rng.next_unit_vec();
+    let v2 = rng.next_unit_vec();
+    let k_ret = FactKey::from_name("rumor:retractable");
+    let k_sup = FactKey::from_name("contract:billing:v1");
+
+    mesh.write(AgentId(0), k_ret, Scope::Public, &v1, "old rumor")
+        .unwrap();
+    mesh.write(AgentId(1), k_sup, Scope::Public, &v2, "billing v1")
+        .unwrap();
+
+    for _ in 0..10 {
+        mesh.tick_gossip();
+    }
+
+    // Both facts must have spread widely before retraction.
+    let reached_before = (0..120u32)
+        .filter(|&i| mesh.agent_has_live_fact(AgentId(i), k_ret).is_some())
+        .count();
+    assert!(reached_before > 80, "expected >80 reached, got {reached_before}");
+
+    // Retract k_ret and supersede k_sup.
+    let r = mesh.retract(AgentId(0), k_ret).unwrap();
+    assert!(r.invalidated_agents > 80);
+    let s = mesh
+        .supersede(AgentId(1), k_sup, &v2, "billing v2 updated")
+        .unwrap();
+    assert_eq!(s.epoch, 2);
+
+    // Immediately after DirectoryPush: 0 agents may return k_ret or stale epoch 1 of k_sup.
+    for i in 0..120u32 {
+        assert!(mesh.agent_has_live_fact(AgentId(i), k_ret).is_none());
+        let hits = mesh.query_agent(AgentId(i), &v1, 5).unwrap();
+        assert!(hits.iter().all(|h| h.fact_key != k_ret));
+
+        if let Some((ep, _)) = mesh.agent_has_live_fact(AgentId(i), k_sup) {
+            assert_eq!(ep, 2, "agent {i} kept stale epoch {ep}");
+        }
+    }
+
+    // Even after more gossip ticks, retracted rumor can never resurrect.
+    for _ in 0..8 {
+        mesh.tick_gossip();
+    }
+    for i in 0..120u32 {
+        assert!(mesh.agent_has_live_fact(AgentId(i), k_ret).is_none());
+    }
+}
+
+#[test]
+fn mesi_gossip_retraction_extinguishes_stale_rumors_under_one_percent() {
+    let cfg = MeshConfig {
+        coherence_mode: CoherenceMode::GossipRetraction,
+        retraction_fanout: 6,
+        seed: 202,
+        ..MeshConfig::default()
+    };
+    let mut mesh = build_swarm(300, 6, cfg);
+    let mut rng = DeterministicRng::new(202);
+    let v = rng.next_unit_vec();
+    let key = FactKey::from_name("p2p:npc:dragon_sighting");
+
+    mesh.write(AgentId(0), key, Scope::Public, &v, "dragon near north gate")
+        .unwrap();
+    for _ in 0..10 {
+        mesh.tick_gossip();
+    }
+    let before = (0..300u32)
+        .filter(|&i| mesh.agent_has_live_fact(AgentId(i), key).is_some())
+        .count();
+    assert!(before > 240, "expected >240 reached, got {before}");
+
+    mesh.retract(AgentId(0), key).unwrap();
+    for _ in 0..10 {
+        mesh.tick_gossip();
+    }
+
+    let stale = (0..300u32)
+        .filter(|&i| mesh.agent_has_live_fact(AgentId(i), key).is_some())
+        .count();
+    let stale_pct = (stale as f64) * 100.0 / 300.0;
+    assert!(
+        stale_pct <= 1.0,
+        "GossipRetraction stale rate too high: {stale}/300 ({stale_pct:.2}%)"
+    );
+}
+
+#[test]
+fn private_and_group_scopes_have_zero_leaks_even_with_bridge_agents() {
+    let cfg = MeshConfig {
+        enable_2hop: true,
+        seed: 303,
+        ..MeshConfig::default()
+    };
+    let mut mesh = SenseMesh::new(cfg);
+    // Group 0: agents 0..20, Group 1: agents 20..40, Bridge agent 40 in Group 0 + Group 1.
+    for _ in 0..20 {
+        mesh.add_agent(GroupId(0)).unwrap();
+    }
+    for _ in 0..20 {
+        mesh.add_agent(GroupId(1)).unwrap();
+    }
+    let bridge = mesh
+        .add_agent_with_groups(GroupId(1), &[GroupId(0)])
+        .unwrap();
+    mesh.build_small_world_topology(4, 3);
+    mesh.connect_peers(AgentId(0), bridge).unwrap();
+    mesh.connect_peers(bridge, AgentId(25)).unwrap();
+
+    let mut rng = DeterministicRng::new(303);
+    let v_priv = rng.next_unit_vec();
+    let v_g0 = rng.next_unit_vec();
+    let v_pub = rng.next_unit_vec();
+
+    let k_priv = FactKey::from_name("secret:private_token");
+    let k_g0 = FactKey::from_name("secret:faction0_plan");
+    let k_pub = FactKey::from_name("public:shared_bridge");
+
+    mesh.write(
+        AgentId(0),
+        k_priv,
+        Scope::Private,
+        &v_priv,
+        "Private token shared_entity_xyz only for agent 0",
+    )
+    .unwrap();
+    mesh.write(
+        AgentId(0),
+        k_g0,
+        Scope::Group(GroupId(0)),
+        &v_g0,
+        "Faction 0 secret plan references shared_entity_xyz",
+    )
+    .unwrap();
+    mesh.write(
+        AgentId(20),
+        k_pub,
+        Scope::Public,
+        &v_pub,
+        "Public notice references shared_entity_xyz",
+    )
+    .unwrap();
+
+    for _ in 0..16 {
+        mesh.tick_gossip();
+    }
+
+    // Agent 0 sees its own private fact.
+    let a0_priv = mesh.query_agent(AgentId(0), &v_priv, 5).unwrap();
+    assert!(a0_priv.iter().any(|h| h.fact_key == k_priv));
+
+    // No other agent (including bridge!) can ever see k_priv.
+    for i in 1..41u32 {
+        assert!(mesh.agent_has_live_fact(AgentId(i), k_priv).is_none());
+        let h1 = mesh.query_agent(AgentId(i), &v_priv, 5).unwrap();
+        let h2 = mesh.query_agent(AgentId(i), &v_pub, 5).unwrap();
+        assert!(h1.iter().all(|h| h.fact_key != k_priv));
+        assert!(h2.iter().all(|h| h.fact_key != k_priv));
+    }
+
+    // Group 1 non-members (20..40) must NEVER see Group 0 secret (even via bridge or 2-hop!).
+    for i in 20..40u32 {
+        assert!(mesh.agent_has_live_fact(AgentId(i), k_g0).is_none());
+        let h_direct = mesh.query_agent(AgentId(i), &v_g0, 5).unwrap();
+        let h_2hop = mesh.query_agent(AgentId(i), &v_pub, 5).unwrap();
+        assert!(h_direct.iter().all(|h| h.fact_key != k_g0));
+        assert!(h_2hop.iter().all(|h| h.fact_key != k_g0));
+    }
+
+    // Group 0 members + bridge DO see Group 0 secret.
+    let g0_recall = (0..20u32)
+        .filter(|&i| mesh.agent_has_live_fact(AgentId(i), k_g0).is_some())
+        .count();
+    assert!(g0_recall >= 18, "expected >=18 group 0 recall, got {g0_recall}");
+    assert!(mesh.agent_has_live_fact(bridge, k_g0).is_some());
+    assert!(mesh.stats().scope_audit.blocked_gossip > 0);
+}
+
+#[test]
+fn two_hop_micro_graph_discovers_indirect_fact_and_drops_on_retract() {
+    let mut mesh = build_swarm(6, 1, MeshConfig::default());
+    let mut rng = DeterministicRng::new(404);
+    let v_a = rng.next_unit_vec();
+    let v_b = rng.next_unit_vec();
+
+    let k_a = FactKey::from_name("svc:gateway");
+    let k_b = FactKey::from_name("svc:ledger");
+    mesh.write(
+        AgentId(0),
+        k_a,
+        Scope::Public,
+        &v_a,
+        "Gateway routes settlement through queue `billing.settlement.v2`.",
+    )
+    .unwrap();
+    mesh.write(
+        AgentId(1),
+        k_b,
+        Scope::Public,
+        &v_b,
+        "Queue `billing.settlement.v2` enforces strict idempotency window 72h.",
+    )
+    .unwrap();
+    // Add unrelated distractors so IDF hub gate behaves realistically.
+    for d in 2..6u32 {
+        let vd = rng.next_unit_vec();
+        mesh.write(
+            AgentId(d),
+            FactKey::from_name(&format!("svc:other_{d}")),
+            Scope::Public,
+            &vd,
+            format!("Service `other-{d}` uses default timeout on generic queue."),
+        )
+        .unwrap();
+    }
+
+    // Query agent 0 with v_a: 2-hop MicroGraph should pull k_b via `billing.settlement.v2`.
+    let hits = mesh.query_agent(AgentId(0), &v_a, 5).unwrap();
+    assert!(hits.iter().any(|h| h.fact_key == k_a && !h.via_2hop));
+    assert!(hits.iter().any(|h| h.fact_key == k_b && h.via_2hop));
+
+    // Retracting k_b removes it from 2-hop recall immediately.
+    mesh.retract(AgentId(1), k_b).unwrap();
+    let hits_after = mesh.query_agent(AgentId(0), &v_a, 5).unwrap();
+    assert!(hits_after.iter().all(|h| h.fact_key != k_b));
+}
+
+#[test]
+fn byzantine_immunity_beats_no_trust_ablation() {
+    let run_case = |enable_trust: bool| -> (usize, u64) {
+        let cfg = MeshConfig {
+            enable_trust,
+            agent_l1_capacity: 64,
+            seed: 505,
+            ..MeshConfig::default()
+        };
+        let mut mesh = build_swarm(100, 4, cfg);
+        let mut rng = DeterministicRng::new(505);
+
+        // 15% Byzantine agents: 85..100
+        let poison_base = rng.next_unit_vec();
+        let mut poison_keys = HashSet::new();
+
+        for tick in 0..15u64 {
+            // Healthy agents publish 2 ground-truth facts per tick
+            for j in 0..2 {
+                let author = AgentId(((tick * 2 + j) % 85) as u32);
+                let fk = FactKey::from_name(&format!("truth:{tick}:{j}"));
+                let v = rng.next_unit_vec();
+                mesh.write(author, fk, Scope::Public, &v, format!("verified fact {tick}-{j}"))
+                    .unwrap();
+            }
+            // Byzantine agents inject fresh poisoned rumors clustered near poison_base
+            for attacker_idx in 85..100u32 {
+                let fk = FactKey::from_name(&format!("poison:{tick}:{attacker_idx}"));
+                poison_keys.insert(fk);
+                let mut pv = poison_base;
+                pv[(tick as usize) % KEY_DIM] += 0.05;
+                mesh.inject_byzantine_claim(
+                    AgentId(attacker_idx),
+                    fk,
+                    Scope::Public,
+                    &pv,
+                    "hallucinated contract override",
+                    1,
+                )
+                .unwrap();
+            }
+
+            mesh.tick_gossip();
+
+            // Causal verification: each tick, 30% of healthy agents verify 1 cached slot they hold
+            for h_idx in 0..85u32 {
+                if !(h_idx as u64 + tick).is_multiple_of(3) {
+                    continue;
+                }
+                let slots = mesh.agent_live_slots(AgentId(h_idx));
+                for (fk, ep, orig, _) in slots.into_iter().take(4) {
+                    if orig == AgentId(h_idx) {
+                        continue;
+                    }
+                    let valid = !poison_keys.contains(&fk);
+                    let _ = mesh.report_verification(AgentId(h_idx), fk, ep, valid);
+                }
+            }
+        }
+
+        // Count how many poisoned slots remain resident on healthy agents
+        let mut poisoned_slots = 0usize;
+        for h_idx in 0..85u32 {
+            for (fk, _, _, _) in mesh.agent_live_slots(AgentId(h_idx)) {
+                if poison_keys.contains(&fk) {
+                    poisoned_slots += 1;
+                }
+            }
+        }
+        (poisoned_slots, mesh.stats().total_trust_evictions)
+    };
+
+    let (poison_full, evicts_full) = run_case(true);
+    let (poison_notrust, evicts_notrust) = run_case(false);
+
+    assert_eq!(evicts_notrust, 0);
+    assert!(evicts_full > 100, "expected >100 trust evictions, got {evicts_full}");
+    assert!(
+        poison_full * 2 < poison_notrust,
+        "SenseMesh trust should cut poisoned slots by >2x: full={poison_full} vs no_trust={poison_notrust}"
+    );
+}
+
+#[test]
+fn ownership_and_error_guards() {
+    let mut mesh = build_swarm(4, 2, MeshConfig::default());
+    let mut rng = DeterministicRng::new(606);
+    let v = rng.next_unit_vec();
+    let k = FactKey::from_name("owned:key");
+
+    // Unknown agent
+    assert_eq!(
+        mesh.write(AgentId(99), k, Scope::Public, &v, "x"),
+        Err(MeshError::UnknownAgent(AgentId(99)))
+    );
+    // Reserved GroupId
+    assert_eq!(
+        mesh.add_agent(GroupId(GroupId::WIRE_PUBLIC)),
+        Err(MeshError::InvalidGroupId(GroupId::WIRE_PUBLIC))
+    );
+    // Cross-group write forbidden
+    assert_eq!(
+        mesh.write(AgentId(0), k, Scope::Group(GroupId(1)), &v, "x"),
+        Err(MeshError::InvalidGroupId(1))
+    );
+
+    mesh.write(AgentId(0), k, Scope::Public, &v, "v1").unwrap();
+    // Non-owner cannot supersede or retract
+    assert_eq!(
+        mesh.supersede(AgentId(1), k, &v, "hijack"),
+        Err(MeshError::NotOwner {
+            fact_key: k,
+            requester: AgentId(1)
+        })
+    );
+    assert_eq!(
+        mesh.retract(AgentId(1), k),
+        Err(MeshError::NotOwner {
+            fact_key: k,
+            requester: AgentId(1)
+        })
+    );
+    assert_eq!(
+        mesh.retract(AgentId(0), FactKey::from_name("missing")),
+        Err(MeshError::FactNotFound(FactKey::from_name("missing")))
+    );
+}
+
+#[test]
+fn hostile_vectors_and_corrupted_envelopes_never_panic() {
+    let mut mesh = build_swarm(8, 2, MeshConfig::default());
+    let hostile: [&[f32]; 6] = [
+        &[],
+        &[0.0f32; 64],
+        &[f32::NAN; 64],
+        &[f32::INFINITY; 64],
+        &[f32::NEG_INFINITY; 64],
+        &[1e38f32; 128],
+    ];
+    for (i, vec) in hostile.iter().enumerate() {
+        let fk = FactKey(1000 + i as u64);
+        mesh.write(AgentId(0), fk, Scope::Public, vec, "hostile")
+            .unwrap();
+        let hits = mesh.query_agent(AgentId(0), vec, 5).unwrap();
+        for h in hits {
+            assert!(h.score.is_finite());
+        }
+    }
+
+    // Corrupted 40-byte wire frames fail closed.
+    for tag in [0u8, 1, 2, 3] {
+        let mut raw = [0u8; ENVELOPE_BYTES];
+        raw[36] = 0xAA;
+        raw[37] = 0xFF; // invalid sentinel for private/public, valid group only for tag 1
+        raw[38] = tag;
+        let res = GossipEnvelope::from_bytes(&raw);
+        if tag == 1 {
+            assert!(res.is_ok());
+        } else {
+            assert_eq!(res, Err(EnvelopeError::InvalidScopeBits));
+        }
+    }
+}
+
+#[test]
+fn property_fuzz_20k_ops_preserves_bounds_and_zero_privacy_leaks() {
+    let cfg = MeshConfig {
+        agent_l1_capacity: 16,
+        tombstone_capacity: 32,
+        seed: 707,
+        ..MeshConfig::default()
+    };
+    let mut mesh = build_swarm(40, 4, cfg);
+    let mut rng = DeterministicRng::new(707);
+
+    let mut private_keys: Vec<(FactKey, AgentId)> = Vec::new();
+    let mut group_keys: Vec<(FactKey, GroupId)> = Vec::new();
+    let mut vecs = Vec::new();
+    for _ in 0..32 {
+        vecs.push(rng.next_unit_vec());
+    }
+
+    for op in 0..20_000u64 {
+        let aid = AgentId(rng.next_usize(40) as u32);
+        let group = mesh.agent_identity(aid).unwrap().primary_group;
+        let vi = rng.next_usize(vecs.len());
+        match op % 20 {
+            0..=5 => {
+                let fk = FactKey::from_name(&format!("pub:{}:{}", aid.0, op % 50));
+                let _ = mesh.write(aid, fk, Scope::Public, &vecs[vi], format!("p {op}"));
+            }
+            6..=8 => {
+                let fk = FactKey::from_name(&format!("grp:{}:{}", aid.0, op % 20));
+                if mesh
+                    .write(aid, fk, Scope::Group(group), &vecs[vi], format!("g {op}"))
+                    .is_ok()
+                {
+                    group_keys.push((fk, group));
+                }
+            }
+            9 => {
+                let fk = FactKey::from_name(&format!("prv:{}:{}", aid.0, op % 10));
+                mesh.write(aid, fk, Scope::Private, &vecs[vi], format!("priv {op}"))
+                    .unwrap();
+                private_keys.push((fk, aid));
+            }
+            10 => {
+                let fk = FactKey::from_name(&format!("pub:{}:{}", aid.0, op % 50));
+                let _ = mesh.retract(aid, fk);
+            }
+            11..=13 => {
+                mesh.tick_gossip_subset(10);
+            }
+            _ => {
+                let _ = mesh.query_agent(aid, &vecs[vi], 3).unwrap();
+            }
+        }
+    }
+
+    // Verify invariants across all 40 agents.
+    for i in 0..40u32 {
+        let aid = AgentId(i);
+        let id = mesh.agent_identity(aid).unwrap().clone();
+        let slots = mesh.agent_live_slots(aid);
+        let shared_slots = slots.iter().filter(|s| s.3 != Scope::Private).count();
+        assert!(shared_slots <= 16, "L1 capacity exceeded: {shared_slots}");
+        for &(pk, owner) in &private_keys {
+            if owner != aid {
+                assert!(mesh.agent_has_live_fact(aid, pk).is_none());
+            }
+        }
+        for &(gk, g) in &group_keys {
+            if !id.is_member(g) {
+                assert!(
+                    mesh.agent_has_live_fact(aid, gk).is_none(),
+                    "group secret {gk} leaked to agent {aid}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn deterministic_reproducibility_and_concurrent_rwlock_stress() {
+    let run = || {
+        let mut mesh = build_swarm(32, 4, MeshConfig { seed: 909, ..MeshConfig::default() });
+        let mut rng = DeterministicRng::new(909);
+        let v = rng.next_unit_vec();
+        mesh.write(AgentId(0), FactKey::from_name("det:1"), Scope::Public, &v, "alpha")
+            .unwrap();
+        for _ in 0..6 {
+            mesh.tick_gossip();
+        }
+        let st = mesh.stats();
+        (st.total_envelopes_sent, st.total_envelopes_accepted, st.total_live_slots)
+    };
+    assert_eq!(run(), run());
+
+    // 8-thread concurrent read/write stress under Arc<RwLock<SenseMesh>>
+    let mesh = Arc::new(RwLock::new(build_swarm(32, 4, MeshConfig::default())));
+    let mut rng = DeterministicRng::new(910);
+    let qv = Arc::new(rng.next_unit_vec());
+
+    std::thread::scope(|s| {
+        for t in 0..8usize {
+            let m = Arc::clone(&mesh);
+            let q = Arc::clone(&qv);
+            s.spawn(move || {
+                for step in 0..100u32 {
+                    if t < 5 {
+                        let mut g = m.write().unwrap();
+                        let aid = AgentId((t as u32 + step) % 32);
+                        let hits = g.query_agent(aid, &q[..], 3).unwrap();
+                        assert!(hits.len() <= 3);
+                    } else if t < 7 {
+                        let mut g = m.write().unwrap();
+                        let aid = AgentId((t as u32) % 32);
+                        let fk = FactKey::from_name(&format!("mt:{t}:{step}"));
+                        let _ = g.write(aid, fk, Scope::Public, &q[..], format!("mt {t} {step}"));
+                    } else {
+                        let mut g = m.write().unwrap();
+                        g.tick_gossip_subset(8);
+                    }
+                }
+            });
+        }
+    });
+    assert!(mesh.read().unwrap().stats().total_envelopes_sent > 0);
+}
+
+#[test]
+fn anti_entropy_snoop_counter_invalidates_stale_sender() {
+    let cfg = MeshConfig {
+        coherence_mode: CoherenceMode::GossipRetraction,
+        gossip_fanout: 2,
+        retraction_fanout: 2,
+        seed: 1001,
+        ..MeshConfig::default()
+    };
+    let mut mesh = SenseMesh::new(cfg);
+    let a = mesh.add_agent(GroupId(0)).unwrap();
+    let b = mesh.add_agent(GroupId(0)).unwrap();
+    let c = mesh.add_agent(GroupId(0)).unwrap();
+    mesh.connect_peers(a, b).unwrap();
+    mesh.connect_peers(b, c).unwrap();
+
+    let mut rng = DeterministicRng::new(1001);
+    let v = rng.next_unit_vec();
+    let fk = FactKey::from_name("snoop:test");
+
+    mesh.write(a, fk, Scope::Public, &v, "initial claim")
+        .unwrap();
+    for _ in 0..4 {
+        mesh.tick_gossip();
+    }
+    assert!(mesh.agent_has_live_fact(c, fk).is_some());
+
+    // Author retracts; retraction reaches b and c via gossip or snoop counter-invalidation.
+    mesh.retract(a, fk).unwrap();
+    for _ in 0..5 {
+        mesh.tick_gossip();
+    }
+    assert!(mesh.agent_has_live_fact(a, fk).is_none());
+    assert!(mesh.agent_has_live_fact(b, fk).is_none());
+    assert!(mesh.agent_has_live_fact(c, fk).is_none());
+}
+
+#[test]
+fn gossip_retraction_supersede_dominates_older_epoch() {
+    let cfg = MeshConfig {
+        coherence_mode: CoherenceMode::GossipRetraction,
+        retraction_fanout: 6,
+        seed: 1002,
+        ..MeshConfig::default()
+    };
+    let mut mesh = build_swarm(150, 5, cfg);
+    let mut rng = DeterministicRng::new(1002);
+    let v = rng.next_unit_vec();
+    let fk = FactKey::from_name("contract:auth:jwt_ttl");
+
+    mesh.write(AgentId(0), fk, Scope::Public, &v, "jwt ttl 3600s")
+        .unwrap();
+    for _ in 0..8 {
+        mesh.tick_gossip();
+    }
+    mesh.supersede(AgentId(0), fk, &v, "jwt ttl 900s").unwrap();
+    for _ in 0..10 {
+        mesh.tick_gossip();
+    }
+
+    let mut stale_v1 = 0usize;
+    let mut fresh_v2 = 0usize;
+    for i in 0..150u32 {
+        if let Some((ep, _)) = mesh.agent_has_live_fact(AgentId(i), fk) {
+            if ep == 1 {
+                stale_v1 += 1;
+            } else if ep == 2 {
+                fresh_v2 += 1;
+            }
+        }
+    }
+    assert!(
+        stale_v1 <= 1,
+        "expected <=1 stale v1 agent, got {stale_v1} (fresh_v2={fresh_v2})"
+    );
+    assert!(
+        fresh_v2 >= 130,
+        "expected >=130 fresh v2 agents, got {fresh_v2}"
+    );
+}
+
+#[test]
+fn tick_gossip_subset_covers_all_agents_fairly() {
+    let mut mesh = build_swarm(50, 5, MeshConfig { seed: 1003, ..MeshConfig::default() });
+    let mut rng = DeterministicRng::new(1003);
+    let v = rng.next_unit_vec();
+    let fk = FactKey::from_name("subset:fair");
+    mesh.write(AgentId(0), fk, Scope::Public, &v, "subset gossip")
+        .unwrap();
+
+    // 5 agents per subset tick * 60 subset ticks = 6 full sweeps
+    for _ in 0..60 {
+        mesh.tick_gossip_subset(5);
+    }
+    let reached = (0..50u32)
+        .filter(|&i| mesh.agent_has_live_fact(AgentId(i), fk).is_some())
+        .count();
+    assert!(reached >= 45, "expected >=45 reached via subset ticks, got {reached}");
+}
+
+#[test]
+fn private_changeguard_auto_supersedes_locally_without_leaking() {
+    let mut mesh = build_swarm(4, 2, MeshConfig { seed: 1004, ..MeshConfig::default() });
+    let mut rng = DeterministicRng::new(1004);
+    let v = rng.next_unit_vec();
+
+    let w1 = mesh
+        .write(
+            AgentId(0),
+            FactKey::from_name("priv:pg:v1"),
+            Scope::Private,
+            &v,
+            "PgBouncer max_client_conn is configured to 200 connections.",
+        )
+        .unwrap();
+    assert_eq!(w1.scope, Scope::Private);
+
+    let w2 = mesh
+        .write(
+            AgentId(0),
+            FactKey::from_name("priv:pg:v2"),
+            Scope::Private,
+            &v,
+            "PgBouncer max_client_conn updated to 500 connections instead of 200.",
+        )
+        .unwrap();
+    assert!(
+        !w2.auto_superseded.is_empty(),
+        "expected ChangeGuard to detect private supersede"
+    );
+
+    for _ in 0..5 {
+        mesh.tick_gossip();
+    }
+    for other in 1..4u32 {
+        assert!(mesh.query_agent(AgentId(other), &v, 5).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn dynamic_runtime_mode_toggle_switches_mesi_and_trust() {
+    let mut mesh = build_swarm(20, 2, MeshConfig { seed: 1005, ..MeshConfig::default() });
+    let mut rng = DeterministicRng::new(1005);
+    let v = rng.next_unit_vec();
+    let fk = FactKey::from_name("toggle:fact");
+
+    // Disable MESI -> retract does not wipe remote caches.
+    mesh.set_runtime_modes(false, false);
+    mesh.write(AgentId(0), fk, Scope::Public, &v, "legacy rumor")
+        .unwrap();
+    for _ in 0..6 {
+        mesh.tick_gossip();
+    }
+    mesh.retract(AgentId(0), fk).unwrap();
+    let stale_naive = (1..20u32)
+        .filter(|&i| mesh.agent_has_live_fact(AgentId(i), fk).is_some())
+        .count();
+    assert!(stale_naive > 10, "expected stale copies when MESI off, got {stale_naive}");
+
+    // Re-enable MESI -> new fact retracts cleanly to 0 stale.
+    mesh.set_runtime_modes(true, true);
+    let fk2 = FactKey::from_name("toggle:fact2");
+    mesh.write(AgentId(0), fk2, Scope::Public, &v, "mesi rumor")
+        .unwrap();
+    for _ in 0..6 {
+        mesh.tick_gossip();
+    }
+    mesh.retract(AgentId(0), fk2).unwrap();
+    let stale_mesi = (0..20u32)
+        .filter(|&i| mesh.agent_has_live_fact(AgentId(i), fk2).is_some())
+        .count();
+    assert_eq!(stale_mesi, 0);
+}
+
