@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>sense-mesh | Coherent 1.58-Bit Swarm Memory (WASM Live Demo)</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --panel: #121821;
+    --border: #222e3d;
+    --text: #dce6f2;
+    --muted: #7f92a8;
+    --cyan: #38bdf8;
+    --gold: #facc15;
+    --orange: #fb923c;
+    --red: #f43f5e;
+    --purple: #c084fc;
+    --green: #34d399;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+  }
+  header {
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  header h1 { font-size: 16px; letter-spacing: 0.4px; color: #f8fafc; }
+  header .sub { font-size: 12px; color: var(--muted); }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+    gap: 8px;
+    padding: 10px 20px;
+    background: #0e131b;
+    border-bottom: 1px solid var(--border);
+  }
+  .stat {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+  }
+  .stat .label { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+  .stat .val { font-size: 17px; font-weight: 700; margin-top: 2px; }
+  .val.ok { color: var(--green); }
+  .val.warn { color: var(--orange); }
+  .val.bad { color: var(--red); }
+  .val.info { color: var(--cyan); }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 20px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    align-items: center;
+  }
+  button {
+    background: #1b2432;
+    color: var(--text);
+    border: 1px solid #304157;
+    border-radius: 5px;
+    padding: 7px 12px;
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  button:hover { background: #263448; border-color: var(--cyan); }
+  button.primary { border-color: var(--cyan); color: #e0f2fe; }
+  button.gold { border-color: var(--gold); color: #fef9c3; }
+  button.danger { border-color: var(--red); color: #ffe4e6; }
+  button.purple { border-color: var(--purple); color: #f3e8ff; }
+  button.active { background: #14322a; border-color: var(--green); color: #d1fae5; }
+  button.inactive { background: #2d161b; border-color: var(--red); color: #fecdd3; }
+  .sep { width: 1px; height: 24px; background: var(--border); margin: 0 4px; }
+  main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 14px 20px;
+    position: relative;
+  }
+  canvas {
+    width: 100%;
+    max-width: 1120px;
+    height: 540px;
+    background: #080b10;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    margin-top: 10px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  #banner {
+    display: none;
+    background: #2c1419;
+    border: 1px solid var(--red);
+    color: #fecdd3;
+    padding: 10px 16px;
+    border-radius: 6px;
+    margin-bottom: 10px;
+    font-size: 12px;
+    max-width: 1120px;
+    width: 100%;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>sense-mesh :: Coherent 1.58-Bit Swarm Memory (Pure Rust WASM)</h1>
+    <div class="sub">40-byte BitPointer gossip | MESI invalidation | Fail-closed privacy rings | Online 1.58-bit STE Byzantine immunity</div>
+  </div>
+  <div class="sub" id="status">Loading sense_mesh_wasm.wasm...</div>
+</header>
+
+<section class="stats">
+  <div class="stat"><div class="label">Agents</div><div class="val info" id="m-agents">0</div></div>
+  <div class="stat"><div class="label">Tick (us)</div><div class="val info" id="m-tick-us">0</div></div>
+  <div class="stat"><div class="label">Stale %</div><div class="val ok" id="m-stale">0.00%</div></div>
+  <div class="stat"><div class="label">Privacy Leaks</div><div class="val ok" id="m-leaks">0</div></div>
+  <div class="stat"><div class="label">Byzantine Blocked</div><div class="val ok" id="m-byz">0.00%</div></div>
+  <div class="stat"><div class="label">Est. RAM</div><div class="val info" id="m-ram">0 KB</div></div>
+  <div class="stat"><div class="label">40B Envelopes</div><div class="val info" id="m-envs">0</div></div>
+  <div class="stat"><div class="label">ACL Blocks</div><div class="val ok" id="m-acl">0</div></div>
+</section>
+
+<section class="controls">
+  <button class="primary" id="btn-pub">Inject Public Fact</button>
+  <button class="gold" id="btn-grp">Inject Faction 0 Secret</button>
+  <button class="danger" id="btn-ret">Retract Latest Fact</button>
+  <button class="purple" id="btn-byz">Spawn 15% Byzantine Liars</button>
+  <div class="sep"></div>
+  <button class="active" id="btn-mesi">Mode: SenseMesh MESI</button>
+  <button class="active" id="btn-trust">1.58-Bit STE Trust: ON</button>
+  <div class="sep"></div>
+  <button id="btn-500">Reset 600 Agents</button>
+  <button id="btn-1000">Reset 1,000 Agents</button>
+</section>
+
+<main>
+  <div id="banner"></div>
+  <canvas id="world" width="1120" height="540"></canvas>
+  <div class="legend">
+    <span><i class="dot" style="background:#38bdf8"></i>Live Public Fact</span>
+    <span><i class="dot" style="background:#facc15"></i>Faction 0 Group Secret (isolated)</span>
+    <span><i class="dot" style="background:#fb923c"></i>Stale Retracted Rumor</span>
+    <span><i class="dot" style="background:#c084fc"></i>Poisoned Healthy Agent</span>
+    <span><i class="dot" style="background:#f43f5e"></i>Byzantine Liar</span>
+    <span><i class="dot" style="background:#34d399"></i>STE Immune Shield Ring</span>
+  </div>
+</main>
+
+<script>
+(async function() {
+  const FACTION_COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6", "#14b8a6"];
+  const canvas = document.getElementById("world");
+  const ctx = canvas.getContext("2d");
+  const statusEl = document.getElementById("status");
+  const bannerEl = document.getElementById("banner");
+
+  let wasm = null;
+  let agentCount = 600;
+  let groupCount = 6;
+  let mesiOn = true;
+  let trustOn = true;
+  let positions = [];
+  let frameCounter = 0;
+  let lastTickUs = 0;
+
+  function computeLayout(n, groups) {
+    const pts = new Array(n);
+    const cx = canvas.width / 2;
+    const cy = canvas.height / 2;
+    const ringR = Math.min(canvas.width, canvas.height) * 0.34;
+    const clusterR = Math.min(canvas.width, canvas.height) * 0.145;
+    let seed = 1337;
+    function rand() {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    }
+    for (let i = 0; i < n; i++) {
+      const g = i % groups;
+      const gAngle = (g / groups) * Math.PI * 2 - Math.PI / 2;
+      const gx = cx + Math.cos(gAngle) * ringR;
+      const gy = cy + Math.sin(gAngle) * ringR;
+      const r = Math.sqrt(rand()) * clusterR;
+      const theta = rand() * Math.PI * 2;
+      pts[i] = { x: gx + Math.cos(theta) * r, y: gy + Math.sin(theta) * r, g };
+    }
+    return pts;
+  }
+
+  async function loadWasm() {
+    const candidates = [
+      "./sense_mesh_wasm.wasm",
+      "../target/wasm32-unknown-unknown/release/sense_mesh_wasm.wasm"
+    ];
+    let lastErr = null;
+    for (const url of candidates) {
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) continue;
+        const bytes = await resp.arrayBuffer();
+        const mod = await WebAssembly.instantiate(bytes, {});
+        statusEl.textContent = "WASM ready (" + url + ")";
+        return mod.instance.exports;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    bannerEl.style.display = "block";
+    bannerEl.textContent = "Could not load sense_mesh_wasm.wasm. Build it with: cargo build --release --target wasm32-unknown-unknown -p sense-mesh-wasm && cp target/wasm32-unknown-unknown/release/sense_mesh_wasm.wasm demo/ then serve via python3 -m http.server 8080 --directory demo (" + lastErr + ")";
+    statusEl.textContent = "WASM not found";
+    return null;
+  }
+
+  function resetWorld(n) {
+    if (!wasm) return;
+    agentCount = n;
+    positions = computeLayout(agentCount, groupCount);
+    wasm.mesh_init(agentCount, groupCount, 2026);
+    wasm.mesh_set_mode(mesiOn ? 1 : 0, trustOn ? 1 : 0);
+    updateModeButtons();
+  }
+
+  function updateModeButtons() {
+    const mBtn = document.getElementById("btn-mesi");
+    mBtn.textContent = mesiOn ? "Mode: SenseMesh MESI" : "Mode: Naive Gossip";
+    mBtn.className = mesiOn ? "active" : "inactive";
+
+    const tBtn = document.getElementById("btn-trust");
+    tBtn.textContent = trustOn ? "1.58-Bit STE Trust: ON" : "1.58-Bit STE Trust: OFF";
+    tBtn.className = trustOn ? "active" : "inactive";
+  }
+
+  document.getElementById("btn-pub").onclick = () => { if (wasm) wasm.mesh_inject_public_fact(); };
+  document.getElementById("btn-grp").onclick = () => { if (wasm) wasm.mesh_inject_group_secret(0); };
+  document.getElementById("btn-ret").onclick = () => { if (wasm) wasm.mesh_retract_latest(); };
+  document.getElementById("btn-byz").onclick = () => { if (wasm) wasm.mesh_spawn_byzantine(15); };
+  document.getElementById("btn-mesi").onclick = () => {
+    mesiOn = !mesiOn;
+    if (wasm) wasm.mesh_set_mode(mesiOn ? 1 : 0, trustOn ? 1 : 0);
+    updateModeButtons();
+  };
+  document.getElementById("btn-trust").onclick = () => {
+    trustOn = !trustOn;
+    if (wasm) wasm.mesh_set_mode(mesiOn ? 1 : 0, trustOn ? 1 : 0);
+    updateModeButtons();
+  };
+  document.getElementById("btn-500").onclick = () => resetWorld(600);
+  document.getElementById("btn-1000").onclick = () => resetWorld(1000);
+
+  function render() {
+    frameCounter++;
+    if (wasm && frameCounter % 6 === 0) {
+      const t0 = performance.now();
+      wasm.mesh_step();
+      lastTickUs = Math.round((performance.now() - t0) * 1000);
+    }
+
+    ctx.fillStyle = "#080b10";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Draw faction boundary rings
+    const cx = canvas.width / 2;
+    const cy = canvas.height / 2;
+    const ringR = Math.min(canvas.width, canvas.height) * 0.34;
+    const clusterR = Math.min(canvas.width, canvas.height) * 0.16;
+    for (let g = 0; g < groupCount; g++) {
+      const a = (g / groupCount) * Math.PI * 2 - Math.PI / 2;
+      const gx = cx + Math.cos(a) * ringR;
+      const gy = cy + Math.sin(a) * ringR;
+      ctx.beginPath();
+      ctx.arc(gx, gy, clusterR, 0, Math.PI * 2);
+      ctx.strokeStyle = g === 0 ? "rgba(250, 204, 21, 0.35)" : "rgba(148, 163, 184, 0.15)";
+      ctx.lineWidth = g === 0 ? 1.5 : 1;
+      ctx.stroke();
+      ctx.fillStyle = "rgba(148, 163, 184, 0.55)";
+      ctx.font = "11px monospace";
+      ctx.fillText("FACTION " + g, gx - 30, gy - clusterR - 6);
+    }
+
+    if (wasm) {
+      // Draw sampled 40-byte gossip arcs
+      const eCount = wasm.mesh_get_edge_count();
+      for (let e = 0; e < eCount; e++) {
+        const packed = wasm.mesh_get_edge(e);
+        const src = (packed >>> 16) & 0xFFFF;
+        const dst = packed & 0xFFFF;
+        if (src >= positions.length || dst >= positions.length) continue;
+        const ek = wasm.mesh_get_edge_kind(e);
+        ctx.beginPath();
+        ctx.moveTo(positions[src].x, positions[src].y);
+        ctx.lineTo(positions[dst].x, positions[dst].y);
+        if (ek === 0) ctx.strokeStyle = "rgba(56, 189, 248, 0.25)";
+        else if (ek === 1) ctx.strokeStyle = "rgba(250, 204, 21, 0.45)";
+        else if (ek === 2) ctx.strokeStyle = "rgba(251, 146, 60, 0.35)";
+        else if (ek === 3) ctx.strokeStyle = "rgba(52, 211, 153, 0.35)";
+        else if (ek === 4) ctx.strokeStyle = "rgba(244, 63, 94, 0.28)";
+        else ctx.strokeStyle = "rgba(192, 132, 252, 0.35)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
+      // Draw agents
+      for (let i = 0; i < positions.length; i++) {
+        const st = wasm.mesh_get_agent_state(i);
+        const g = st & 0x0F;
+        const kind = (st >>> 4) & 0x0F;
+        const shield = (st >>> 8) & 0xFF;
+        const p = positions[i];
+
+        let color = FACTION_COLORS[g % FACTION_COLORS.length];
+        let radius = 2.6;
+        if (kind === 1) { color = "#38bdf8"; radius = 3.2; }
+        else if (kind === 2) { color = "#fb923c"; radius = 3.6; }
+        else if (kind === 3) { color = "#facc15"; radius = 3.5; }
+        else if (kind === 4) { color = "#c084fc"; radius = 3.6; }
+        else if (kind === 5) { color = "#f43f5e"; radius = 3.9; }
+
+        if (shield > 0) {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, radius + 2.2, 0, Math.PI * 2);
+          ctx.strokeStyle = "rgba(52, 211, 153, 0.7)";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+      }
+
+      // Update live telemetry counters
+      const staleBps = wasm.mesh_get_metric(2);
+      const leaks = wasm.mesh_get_metric(3);
+      const byzBps = wasm.mesh_get_metric(4);
+      const ramKb = wasm.mesh_get_metric(5);
+      const envs = wasm.mesh_get_metric(8);
+      const acl = wasm.mesh_get_metric(7);
+
+      document.getElementById("m-agents").textContent = wasm.mesh_get_metric(0);
+      document.getElementById("m-tick-us").textContent = lastTickUs;
+      const staleEl = document.getElementById("m-stale");
+      staleEl.textContent = (staleBps / 100).toFixed(2) + "%";
+      staleEl.className = "val " + (staleBps <= 100 ? "ok" : "warn");
+
+      const leaksEl = document.getElementById("m-leaks");
+      leaksEl.textContent = leaks;
+      leaksEl.className = "val " + (leaks === 0 ? "ok" : "bad");
+
+      document.getElementById("m-byz").textContent = (byzBps / 100).toFixed(2) + "%";
+      document.getElementById("m-ram").textContent = ramKb >= 1024 ? (ramKb / 1024).toFixed(2) + " MB" : ramKb + " KB";
+      document.getElementById("m-envs").textContent = envs.toLocaleString();
+      document.getElementById("m-acl").textContent = acl.toLocaleString();
+    }
+
+    requestAnimationFrame(render);
+  }
+
+  wasm = await loadWasm();
+  if (wasm) {
+    resetWorld(agentCount);
+    wasm.mesh_inject_public_fact();
+  }
+  requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>
