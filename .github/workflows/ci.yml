@@ -1,0 +1,27 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - name: Build workspace (release)
+        run: cargo build --release --workspace
+      - name: Run workspace tests (release)
+        run: cargo test --release --workspace
+      - name: Run strict clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic
+      - name: Run coding swarm example
+        run: cargo run --release --example coding_swarm -p sense-mesh-core
+      - name: Build wasm32 demo target
+        run: cargo build --release --target wasm32-unknown-unknown -p sense-mesh-wasm
