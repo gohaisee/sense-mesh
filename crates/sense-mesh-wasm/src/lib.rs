@@ -24,6 +24,7 @@ struct DemoWorld {
     retracted_keys: HashSet<FactKey>,
     group0_secret_key: Option<FactKey>,
     byzantine_agents: HashSet<AgentId>,
+    slander_active: bool,
     poison_keys: HashSet<FactKey>,
     poison_center: [f32; KEY_DIM],
     fact_seq: u64,
@@ -74,6 +75,7 @@ impl DemoWorld {
             retracted_keys: HashSet::new(),
             group0_secret_key: None,
             byzantine_agents: HashSet::new(),
+            slander_active: false,
             poison_keys: HashSet::new(),
             poison_center,
             fact_seq: 1,
@@ -154,6 +156,18 @@ impl DemoWorld {
         self.byzantine_agents.len() as u32
     }
 
+    fn toggle_slander(&mut self, enabled: bool) -> u32 {
+        self.slander_active = enabled;
+        if enabled && self.byzantine_agents.is_empty() {
+            let _ = self.spawn_byzantine(15);
+        }
+        if enabled && self.latest_public_key.is_none() {
+            let _ = self.inject_public();
+        }
+        self.refresh_snapshot();
+        u32::from(self.slander_active)
+    }
+
     fn step(&mut self) -> u32 {
         let tick = self.mesh.current_tick();
 
@@ -177,6 +191,19 @@ impl DemoWorld {
                     "hallucinated rumor",
                     1,
                 );
+                // Slander Attack mode: Byzantine agents simultaneously forge retractions against honest authors
+                if self.slander_active
+                    && let Some((honest_fk, honest_orig, ref honest_vec)) = self.latest_public_key
+                {
+                    let _ = self.mesh.inject_slander_retraction(
+                        attacker,
+                        honest_fk,
+                        1,
+                        honest_orig,
+                        Scope::Public,
+                        honest_vec,
+                    );
+                }
             }
         }
 
@@ -192,11 +219,8 @@ impl DemoWorld {
                 if !(i as u64 + tick).is_multiple_of(3) {
                     continue;
                 }
-                let slots = self.mesh.agent_live_slots(aid);
-                for (fk, ep, orig, _) in slots.into_iter().take(4) {
-                    if orig == aid {
-                        continue;
-                    }
+                let slots = self.mesh.agent_unverified_slots(aid);
+                for (fk, ep, _orig, _) in slots.into_iter().take(4) {
                     let is_valid = !self.poison_keys.contains(&fk);
                     let _ = self.mesh.report_verification(aid, fk, ep, is_valid);
                 }
@@ -329,8 +353,29 @@ impl DemoWorld {
         self.metrics[7] = st.scope_audit.total_blocked() as u32;
         self.metrics[8] = st.total_envelopes_sent as u32;
         self.metrics[9] = st.quarantined_peer_links as u32;
+        let mut false_quarantines = 0u32;
+        if let Some((_, honest_orig, _)) = self.latest_public_key {
+            let q_thresh = self.mesh.config().trust.quarantine_peer_thresh;
+            for i in 0..self.n_agents {
+                let obs = AgentId(i as u32);
+                if obs == honest_orig || self.byzantine_agents.contains(&obs) {
+                    continue;
+                }
+                if self
+                    .mesh
+                    .peer_trust_score(obs, honest_orig)
+                    .is_some_and(|s| s < q_thresh)
+                {
+                    false_quarantines = false_quarantines.saturating_add(1);
+                }
+            }
+        }
+
         self.metrics[10] = poisoned_healthy;
         self.metrics[11] = self.byzantine_agents.len() as u32;
+        self.metrics[12] = st.total_slander_drops as u32;
+        self.metrics[13] = st.total_slander_backfires as u32;
+        self.metrics[14] = false_quarantines;
     }
 }
 
@@ -401,6 +446,16 @@ mod wasm_exports {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "C" fn mesh_toggle_slander(enabled: u32) -> u32 {
+        if let Ok(mut guard) = WORLD.lock()
+            && let Some(world) = guard.as_mut()
+        {
+            return world.toggle_slander(enabled != 0);
+        }
+        0
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn mesh_step() -> u32 {
         if let Ok(mut guard) = WORLD.lock()
             && let Some(world) = guard.as_mut()
@@ -464,7 +519,7 @@ mod wasm_exports {
 pub use wasm_exports::{
     mesh_get_agent_state, mesh_get_edge, mesh_get_edge_count, mesh_get_edge_kind, mesh_get_metric,
     mesh_init, mesh_inject_group_secret, mesh_inject_public_fact, mesh_retract_latest,
-    mesh_set_mode, mesh_spawn_byzantine, mesh_step,
+    mesh_set_mode, mesh_spawn_byzantine, mesh_step, mesh_toggle_slander,
 };
 
 #[cfg(test)]

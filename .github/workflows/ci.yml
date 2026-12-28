@@ -21,6 +21,8 @@ jobs:
         run: cargo test --release --workspace
       - name: Run strict clippy
         run: cargo clippy --workspace --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic
+      - name: Build C-ABI static/shared library
+        run: cargo build --release -p sense-mesh-capi
       - name: Run coding swarm example
         run: cargo run --release --example coding_swarm -p sense-mesh-core
       - name: Build wasm32 demo target

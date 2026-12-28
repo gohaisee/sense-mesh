@@ -143,6 +143,8 @@
   <div class="stat"><div class="label">Stale %</div><div class="val ok" id="m-stale">0.00%</div></div>
   <div class="stat"><div class="label">Privacy Leaks</div><div class="val ok" id="m-leaks">0</div></div>
   <div class="stat"><div class="label">Byzantine Blocked</div><div class="val ok" id="m-byz">0.00%</div></div>
+  <div class="stat"><div class="label">Slander Blocked</div><div class="val ok" id="m-slander">0</div></div>
+  <div class="stat"><div class="label">False Quarantines</div><div class="val ok" id="m-fq">0</div></div>
   <div class="stat"><div class="label">Est. RAM</div><div class="val info" id="m-ram">0 KB</div></div>
   <div class="stat"><div class="label">40B Envelopes</div><div class="val info" id="m-envs">0</div></div>
   <div class="stat"><div class="label">ACL Blocks</div><div class="val ok" id="m-acl">0</div></div>
@@ -153,6 +155,7 @@
   <button class="gold" id="btn-grp">Inject Faction 0 Secret</button>
   <button class="danger" id="btn-ret">Retract Latest Fact</button>
   <button class="purple" id="btn-byz">Spawn 15% Byzantine Liars</button>
+  <button class="danger" id="btn-slander">Slander Attack: OFF</button>
   <div class="sep"></div>
   <button class="active" id="btn-mesi">Mode: SenseMesh MESI</button>
   <button class="active" id="btn-trust">1.58-Bit STE Trust: ON</button>
@@ -187,6 +190,7 @@
   let groupCount = 6;
   let mesiOn = true;
   let trustOn = true;
+  let slanderOn = false;
   let positions = [];
   let frameCounter = 0;
   let lastTickUs = 0;
@@ -241,6 +245,7 @@
   function resetWorld(n) {
     if (!wasm) return;
     agentCount = n;
+    slanderOn = false;
     positions = computeLayout(agentCount, groupCount);
     wasm.mesh_init(agentCount, groupCount, 2026);
     wasm.mesh_set_mode(mesiOn ? 1 : 0, trustOn ? 1 : 0);
@@ -255,12 +260,21 @@
     const tBtn = document.getElementById("btn-trust");
     tBtn.textContent = trustOn ? "1.58-Bit STE Trust: ON" : "1.58-Bit STE Trust: OFF";
     tBtn.className = trustOn ? "active" : "inactive";
+
+    const sBtn = document.getElementById("btn-slander");
+    sBtn.textContent = slanderOn ? "Slander Attack: ACTIVE" : "Slander Attack: OFF";
+    sBtn.className = slanderOn ? "inactive" : "danger";
   }
 
   document.getElementById("btn-pub").onclick = () => { if (wasm) wasm.mesh_inject_public_fact(); };
   document.getElementById("btn-grp").onclick = () => { if (wasm) wasm.mesh_inject_group_secret(0); };
   document.getElementById("btn-ret").onclick = () => { if (wasm) wasm.mesh_retract_latest(); };
   document.getElementById("btn-byz").onclick = () => { if (wasm) wasm.mesh_spawn_byzantine(15); };
+  document.getElementById("btn-slander").onclick = () => {
+    slanderOn = !slanderOn;
+    if (wasm) wasm.mesh_toggle_slander(slanderOn ? 1 : 0);
+    updateModeButtons();
+  };
   document.getElementById("btn-mesi").onclick = () => {
     mesiOn = !mesiOn;
     if (wasm) wasm.mesh_set_mode(mesiOn ? 1 : 0, trustOn ? 1 : 0);
@@ -359,6 +373,8 @@
       const staleBps = wasm.mesh_get_metric(2);
       const leaks = wasm.mesh_get_metric(3);
       const byzBps = wasm.mesh_get_metric(4);
+      const slanderDrops = wasm.mesh_get_metric(12);
+      const falseQuars = wasm.mesh_get_metric(14);
       const ramKb = wasm.mesh_get_metric(5);
       const envs = wasm.mesh_get_metric(8);
       const acl = wasm.mesh_get_metric(7);
@@ -374,6 +390,10 @@
       leaksEl.className = "val " + (leaks === 0 ? "ok" : "bad");
 
       document.getElementById("m-byz").textContent = (byzBps / 100).toFixed(2) + "%";
+      document.getElementById("m-slander").textContent = slanderDrops.toLocaleString();
+      const fqEl = document.getElementById("m-fq");
+      fqEl.textContent = falseQuars;
+      fqEl.className = "val " + (falseQuars === 0 ? "ok" : "bad");
       document.getElementById("m-ram").textContent = ramKb >= 1024 ? (ramKb / 1024).toFixed(2) + " MB" : ramKb + " KB";
       document.getElementById("m-envs").textContent = envs.toLocaleString();
       document.getElementById("m-acl").textContent = acl.toLocaleString();
