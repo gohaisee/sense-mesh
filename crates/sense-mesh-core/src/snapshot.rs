@@ -1,15 +1,16 @@
-//! Binary checksummed snapshot format (`SMSH v1`) for [`SenseMesh`].
+//! Binary checksummed snapshot format (`SMSH v2`) for [`SenseMesh`].
 //!
 //! Preserves full swarm state across restarts without external databases:
 //! - Configuration, RNG state, tick counters, and audit counters
 //! - Agent identities, multi-group memberships, and peer topology
-//! - Resident 40-byte `GossipEnvelope` L1 slots, private L1 entries, tombstones, and outboxes
-//! - Learned two-head 1.58-bit STE trust weights, latent shadow weights, and peer reputations
+//! - Resident 40-byte `GossipEnvelope` L1 slots, private L1 entries, MESI tombstones,
+//!   local-refuted tables, and retraction outboxes
+//! - Learned 152-trit 1.58-bit STE key-cluster weights, latent shadow weights, and peer reputations
 //! - Authoritative `FactDirectory` and content-addressed `PayloadStore` (rebuilding `MicroGraph`)
 //!
 //! Layout:
 //! - Magic: `b"SMSH"` (4 B)
-//! - Version: `1u8` (1 B)
+//! - Version: `2u8` (1 B)
 //! - Flags: `0u8` (1 B)
 //! - Little-endian body with strict OOM count limits and remaining-byte checks
 //! - Footer: FNV-1a 32-bit checksum over all preceding bytes (4 B)
@@ -24,11 +25,11 @@ use crate::gossip::{BIT_KEY_BYTES, DeterministicRng, ENVELOPE_BYTES, FactKey, Go
 use crate::mesh::{AgentNode, AgentSlot, MeshConfig, PrivateEntry, SenseMesh, StoredFact};
 use crate::scope::{AgentId, AgentIdentity, GroupId, Scope, ScopeAudit};
 use crate::trust::{
-    PeerTrustRecord, TRUST_HIDDEN_DIM, TRUST_KEY_DIM, TRUST_META_DIM, TrustConfig, TrustController,
+    PeerTrustRecord, TRUST_HIDDEN_DIM, TRUST_KEY_DIM, TrustConfig, TrustController,
 };
 
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"SMSH";
-pub const SNAPSHOT_VERSION: u8 = 1;
+pub const SNAPSHOT_VERSION: u8 = 2;
 
 // Strict OOM guards against hostile/corrupted length prefixes
 const MAX_SNAP_AGENTS: usize = 100_000;
@@ -42,7 +43,7 @@ const MAX_SNAP_DIR_LINES: usize = 500_000;
 const MAX_SNAP_PAYLOADS: usize = 500_000;
 const MAX_SNAP_STRING_BYTES: usize = 65_536;
 
-/// Errors returned while decoding or reading an `SMSH v1` snapshot.
+/// Errors returned while decoding or reading an `SMSH` snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotError {
     TooSmall,
@@ -116,10 +117,12 @@ impl Writer {
     }
 
     fn str_val(&mut self, s: &str) {
-        let bytes = s.as_bytes();
-        let len = bytes.len().min(MAX_SNAP_STRING_BYTES);
+        let mut len = s.len().min(MAX_SNAP_STRING_BYTES);
+        while len > 0 && !s.is_char_boundary(len) {
+            len -= 1;
+        }
         self.u32(len as u32);
-        self.bytes(&bytes[..len]);
+        self.bytes(&s.as_bytes()[..len]);
     }
 
     fn scope(&mut self, scope: Scope) {
@@ -292,8 +295,8 @@ fn read_envelope_raw(r: &mut Reader<'_>) -> Result<GossipEnvelope, SnapshotError
 }
 
 impl SenseMesh {
-    /// Serialize the full mesh (topology, slots, tombstones, learned 1.58-bit STE weights,
-    /// directory, and payloads) into a checksummed `SMSH v1` binary buffer.
+    /// Serialize the full mesh (topology, slots, tombstones, local refutations, learned
+    /// 152-trit 1.58-bit STE weights, directory, and payloads) into a checksummed `SMSH v2` buffer.
     pub fn save_snapshot_bytes(&self) -> Vec<u8> {
         let mut w = Writer::with_capacity(self.agents.len() * 1024 + self.payloads_len() * 96 + 256);
 
@@ -380,6 +383,17 @@ impl SenseMesh {
                 w.u64(ep);
             }
 
+            // Locally refuted (peer/Byzantine) tombstones (sorted deterministically by key)
+            let mut refuted: Vec<(u64, u64)> =
+                a.local_refuted.iter().map(|(fk, ep)| (fk.0, ep)).collect();
+            refuted.sort_unstable();
+            w.u32(a.local_refuted.max_entries() as u32);
+            w.u32(refuted.len() as u32);
+            for (fk, ep) in refuted {
+                w.u64(fk);
+                w.u64(ep);
+            }
+
             // Retraction outbox
             w.u32(a.retraction_outbox.len() as u32);
             for env in &a.retraction_outbox {
@@ -396,7 +410,7 @@ impl SenseMesh {
             w.u64(a.gossip_cursor as u64);
             w.u64(a.next_private_epoch);
 
-            // Learned 1.58-bit STE TrustController state
+            // Learned 152-trit 1.58-bit STE TrustController state
             write_trust_cfg(&mut w, a.trust.config());
             let tw = a.trust.raw_weights();
             for &v in tw
@@ -404,7 +418,6 @@ impl SenseMesh {
                 .iter()
                 .chain(tw.w1_t.iter())
                 .chain(tw.w2_t.iter())
-                .chain(tw.wm_t.iter())
             {
                 w.u8(v as u8);
             }
@@ -416,7 +429,6 @@ impl SenseMesh {
                 .chain(tw.wk_lat.iter())
                 .chain(tw.w1_lat.iter())
                 .chain(tw.w2_lat.iter())
-                .chain(tw.wm_lat.iter())
             {
                 w.f32(v);
             }
@@ -471,7 +483,7 @@ impl SenseMesh {
         w.finish()
     }
 
-    /// Restore a [`SenseMesh`] from an `SMSH v1` binary buffer after verifying magic, version,
+    /// Restore a [`SenseMesh`] from an `SMSH v2` binary buffer after verifying magic, version,
     /// FNV-1a 32-bit checksum, and strict OOM bounds.
     pub fn load_snapshot_bytes(data: &[u8]) -> Result<Self, SnapshotError> {
         if data.len() < 10 {
@@ -619,6 +631,15 @@ impl SenseMesh {
                 tombstones.record(fk, ep);
             }
 
+            let refuted_cap = (r.u32()? as usize).clamp(8, MAX_SNAP_TOMBSTONES);
+            let n_refuted = r.checked_count(MAX_SNAP_TOMBSTONES, 16, "local_refuted")?;
+            let mut local_refuted = TombstoneTable::new(refuted_cap);
+            for _ in 0..n_refuted {
+                let fk = FactKey(r.u64()?);
+                let ep = r.u64()?;
+                local_refuted.record(fk, ep);
+            }
+
             let n_outbox = r.checked_count(MAX_SNAP_OUTBOX, ENVELOPE_BYTES, "outbox")?;
             let mut retraction_outbox = Vec::with_capacity(n_outbox);
             for _ in 0..n_outbox {
@@ -638,19 +659,17 @@ impl SenseMesh {
             let gossip_cursor = r.u64()? as usize;
             let next_private_epoch = r.u64()?;
 
-            // Restore learned 1.58-bit STE TrustController
+            // Restore learned 152-trit 1.58-bit STE TrustController
             let tc = read_trust_cfg(&mut r)?;
             let wk_t = r.i8_array::<TRUST_KEY_DIM>()?;
             let w1_t = r.i8_array::<{ TRUST_HIDDEN_DIM * TRUST_KEY_DIM }>()?;
             let w2_t = r.i8_array::<TRUST_HIDDEN_DIM>()?;
-            let wm_t = r.i8_array::<TRUST_META_DIM>()?;
-            let scales = r.f32_array::<4>()?;
+            let scales = r.f32_array::<3>()?;
             let b1 = r.f32_array::<TRUST_HIDDEN_DIM>()?;
             let biases = r.f32_array::<2>()?;
             let wk_lat = r.f32_array::<TRUST_KEY_DIM>()?;
             let w1_lat = r.f32_array::<{ TRUST_HIDDEN_DIM * TRUST_KEY_DIM }>()?;
             let w2_lat = r.f32_array::<TRUST_HIDDEN_DIM>()?;
-            let wm_lat = r.f32_array::<TRUST_META_DIM>()?;
 
             let n_peers = r.checked_count(MAX_SNAP_PEERS_PER_AGENT, 14, "peers")?;
             let mut peers = Vec::with_capacity(n_peers);
@@ -672,14 +691,12 @@ impl SenseMesh {
                 wk_t,
                 w1_t,
                 w2_t,
-                wm_t,
                 scales,
                 b1,
                 biases,
                 wk_lat,
                 w1_lat,
                 w2_lat,
-                wm_lat,
                 peers,
                 total_ste_updates,
                 total_evicted,
@@ -694,6 +711,7 @@ impl SenseMesh {
                 slots,
                 private_entries,
                 tombstones,
+                local_refuted,
                 retraction_outbox,
                 neighbors,
                 trust,
@@ -778,7 +796,7 @@ impl SenseMesh {
         ))
     }
 
-    /// Atomically write an `SMSH v1` snapshot to disk (`write tmp -> rename`).
+    /// Atomically write an `SMSH v2` snapshot to disk (`write tmp -> rename`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_to_file(&self, path: impl AsRef<std::path::Path>) -> Result<(), SnapshotError> {
         let target = path.as_ref();
@@ -799,7 +817,7 @@ impl SenseMesh {
         })
     }
 
-    /// Load and verify an `SMSH v1` snapshot from disk.
+    /// Load and verify an `SMSH v2` snapshot from disk.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_from_file(path: impl AsRef<std::path::Path>) -> Result<Self, SnapshotError> {
         let bytes = std::fs::read(path.as_ref()).map_err(|e| SnapshotError::Io(e.to_string()))?;
@@ -814,7 +832,7 @@ mod tests {
     use crate::gossip::DeterministicRng;
 
     #[test]
-    fn smsh_v1_roundtrip_preserves_queries_privacy_and_ste_trust_weights() {
+    fn smsh_v2_roundtrip_preserves_queries_privacy_and_ste_trust_weights() {
         let mut mesh = SenseMesh::new(MeshConfig {
             seed: 4242,
             ..MeshConfig::default()
@@ -861,7 +879,15 @@ mod tests {
 
         let snap = mesh.save_snapshot_bytes();
         assert_eq!(&snap[0..4], b"SMSH");
-        assert_eq!(snap[4], 1);
+        assert_eq!(snap[4], SNAPSHOT_VERSION);
+
+        // Legacy SMSH v1 header returns clean UnsupportedVersion(1)
+        let mut legacy = snap.clone();
+        legacy[4] = 1;
+        assert_eq!(
+            SenseMesh::load_snapshot_bytes(&legacy).unwrap_err(),
+            SnapshotError::UnsupportedVersion(1)
+        );
 
         let mut restored = SenseMesh::load_snapshot_bytes(&snap).unwrap();
         assert_eq!(mesh.agent_count(), restored.agent_count());
@@ -936,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn smsh_v1_atomic_file_roundtrip() {
+    fn smsh_v2_atomic_file_roundtrip() {
         let mut mesh = SenseMesh::new(MeshConfig::default());
         mesh.add_agent(GroupId(0)).unwrap();
         let mut rng = DeterministicRng::new(9);
@@ -955,5 +981,63 @@ mod tests {
         let hits = loaded.query_agent(AgentId(0), &v, 3).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].payload.as_ref(), "ok");
+    }
+
+    #[test]
+    fn smsh_v2_truncates_oversized_multibyte_utf8_cleanly_and_preserves_local_refuted() {
+        let mut mesh = SenseMesh::new(MeshConfig {
+            seed: 777,
+            ..MeshConfig::default()
+        });
+        let a0 = mesh.add_agent(GroupId(0)).unwrap();
+        let a1 = mesh.add_agent(GroupId(0)).unwrap();
+        let liar = mesh.add_agent(GroupId(0)).unwrap();
+        mesh.connect_peers(a0, a1).unwrap();
+        mesh.connect_peers(liar, a1).unwrap();
+
+        // Build >64 KB multibyte UTF-8 payload (Cyrillic + 4-byte emoji straddling the 65536 boundary)
+        let chunk = "проверка_UTF8_границы_🚀_";
+        let mut huge = String::with_capacity(MAX_SNAP_STRING_BYTES + 256);
+        while huge.len() <= MAX_SNAP_STRING_BYTES + 64 {
+            huge.push_str(chunk);
+        }
+        assert!(huge.len() > MAX_SNAP_STRING_BYTES);
+
+        let mut rng = DeterministicRng::new(777);
+        let v_ok = rng.next_unit_vec();
+        let v_bad = rng.next_unit_vec();
+        let k_utf8 = FactKey::from_name("snap:utf8_64k");
+        let k_bad = FactKey::from_name("snap:refuted_fake");
+
+        mesh.write(a0, k_utf8, Scope::Public, &v_ok, huge).unwrap();
+        mesh.inject_byzantine_claim(liar, k_bad, Scope::Public, &v_bad, "bad rumor", 1)
+            .unwrap();
+        for _ in 0..4 {
+            mesh.tick_gossip();
+        }
+        // Agent 1 refutes k_bad -> enters a1.local_refuted
+        let _ = mesh.report_verification(a1, k_bad, 1, false);
+        assert!(mesh.agent_has_live_fact(a1, k_bad).is_none());
+
+        let bytes = mesh.save_snapshot_bytes();
+        let mut restored = SenseMesh::load_snapshot_bytes(&bytes).unwrap();
+
+        // Oversized UTF-8 string decoded cleanly without InvalidData
+        let hits = restored.query_agent(a0, &v_ok, 3).unwrap();
+        let utf8_hit = hits
+            .iter()
+            .find(|h| h.fact_key == k_utf8)
+            .expect("expected k_utf8 in restored query hits");
+        assert!(utf8_hit.payload.len() <= MAX_SNAP_STRING_BYTES);
+        assert!(utf8_hit.payload.starts_with("проверка_UTF8"));
+
+        // After restart, re-gossiping the same refuted fake must still be blocked by local_refuted
+        for _ in 0..6 {
+            restored.tick_gossip();
+        }
+        assert!(
+            restored.agent_has_live_fact(a1, k_bad).is_none(),
+            "refuted fake resurrected on agent 1 after snapshot restore"
+        );
     }
 }

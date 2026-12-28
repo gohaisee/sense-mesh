@@ -336,6 +336,69 @@ pub fn score_bit_key_pair(a: &[u8; BIT_KEY_BYTES], b: &[u8; BIT_KEY_BYTES]) -> f
     ((same - opp) as f32) / denom
 }
 
+/// Deterministic zero-dependency text embedder into a normalized 64D vector (`[f32; KEY_DIM]`).
+///
+/// Uses signed word + character 3-gram SimHash projections (FNV-1a 64-bit + SplitMix64 mixing)
+/// followed by L2 normalization so natural text queries match related payloads without an LLM.
+pub fn hash_text_64(text: &str) -> [f32; KEY_DIM] {
+    #[inline]
+    fn mix_feature(acc: &mut [f32; KEY_DIM], bytes: &[u8], weight: f32) {
+        let mut h = fnv1a_64(bytes);
+        h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 31;
+        for (bit, slot) in acc.iter_mut().enumerate() {
+            if ((h >> bit) & 1) == 1 {
+                *slot += weight;
+            } else {
+                *slot -= weight;
+            }
+        }
+    }
+
+    let mut acc = [0.0f32; KEY_DIM];
+    let mut token = Vec::with_capacity(32);
+    let mut features = 0usize;
+
+    let flush_token = |tok: &mut Vec<u8>, acc: &mut [f32; KEY_DIM], features: &mut usize| {
+        if tok.len() >= 2 {
+            mix_feature(acc, tok, 2.0);
+            *features += 1;
+            if tok.len() >= 4 {
+                for w in tok.windows(3) {
+                    mix_feature(acc, w, 0.5);
+                    *features += 1;
+                }
+            }
+        }
+        tok.clear();
+    };
+
+    for &b in text.as_bytes() {
+        if b.is_ascii_alphanumeric() {
+            token.push(b.to_ascii_lowercase());
+        } else if !token.is_empty() {
+            flush_token(&mut token, &mut acc, &mut features);
+        }
+    }
+    if !token.is_empty() {
+        flush_token(&mut token, &mut acc, &mut features);
+    }
+
+    if features == 0 {
+        let raw = text.as_bytes();
+        if raw.len() >= 3 {
+            for w in raw.windows(3) {
+                mix_feature(&mut acc, w, 1.0);
+            }
+        } else if !raw.is_empty() {
+            mix_feature(&mut acc, raw, 1.0);
+        }
+    }
+
+    sanitize_key_vec(&acc)
+}
+
 /// Zero-dependency deterministic SplitMix64 PRNG for reproducible gossip and benchmarks.
 #[derive(Debug, Clone)]
 pub struct DeterministicRng {
@@ -450,5 +513,25 @@ mod tests {
         );
         let wire = env.to_bytes();
         assert_eq!(GossipEnvelope::from_bytes(&wire), Err(EnvelopeError::PrivateScopeOnWire));
+    }
+
+    #[test]
+    fn hash_text_64_matches_related_text_and_separates_unrelated() {
+        let v_doc = hash_text_64(
+            "ChargeRequest v2: amount_minor:i64, currency:String, idempotency_key:String on billing.settlement.v2.",
+        );
+        let v_query = hash_text_64("ChargeRequest billing idempotency");
+        let v_other = hash_text_64("Local scratchpad: staging API debug token");
+
+        let bk_doc = encode_bit_key(&v_doc);
+        let bk_other = encode_bit_key(&v_other);
+        let qr = prepare_query_64(&v_query);
+
+        let sc_match = score_bit_key(&bk_doc, &qr);
+        let sc_other = score_bit_key(&bk_other, &qr);
+        assert!(
+            sc_match > 0.35 && sc_match > sc_other + 0.25,
+            "expected text match > 0.35 and well above unrelated: match={sc_match:.3}, other={sc_other:.3}"
+        );
     }
 }

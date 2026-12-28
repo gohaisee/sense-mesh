@@ -168,6 +168,7 @@ pub struct TickReport {
     pub stale_drops: u64,
     pub slander_drops: u64,
     pub slander_backfires: u64,
+    pub quorum_pending: u64,
 }
 
 /// Aggregate health and resource snapshot for [`SenseMesh`].
@@ -360,7 +361,7 @@ pub(crate) struct AgentNode {
     pub(crate) slots: Vec<AgentSlot>,
     pub(crate) private_entries: Vec<PrivateEntry>,
     pub(crate) tombstones: TombstoneTable,
-    local_refuted: TombstoneTable,
+    pub(crate) local_refuted: TombstoneTable,
     pub(crate) retraction_outbox: Vec<GossipEnvelope>,
     pub(crate) neighbors: Vec<AgentId>,
     pub(crate) trust: TrustController,
@@ -368,6 +369,8 @@ pub(crate) struct AgentNode {
     pub(crate) gossip_cursor: usize,
     pub(crate) next_private_epoch: u64,
     pending_accusations: Vec<AccusationEntry>,
+    authored_envelopes_accepted: u64,
+    authored_envelopes_trust_evicted: u64,
 }
 
 impl AgentNode {
@@ -392,6 +395,8 @@ impl AgentNode {
             gossip_cursor: 0,
             next_private_epoch: 1,
             pending_accusations: Vec::new(),
+            authored_envelopes_accepted: 0,
+            authored_envelopes_trust_evicted: 0,
         }
     }
 
@@ -553,6 +558,7 @@ impl AgentNode {
             + slots_b
             + priv_b
             + self.tombstones.approx_bytes()
+            + self.local_refuted.approx_bytes()
             + outbox_b
             + nb_b
             + self.trust.approx_bytes()
@@ -756,6 +762,7 @@ impl SenseMesh {
         if scope == Scope::Private {
             let step = self.tick.max(1);
             let budget = self.cfg.local_engine_budget_bytes;
+            let max_priv = self.cfg.agent_l1_capacity.max(1);
             let node = &mut self.agents[ai];
             let epoch = node.next_private_epoch;
             node.next_private_epoch = node.next_private_epoch.saturating_add(1);
@@ -780,10 +787,23 @@ impl SenseMesh {
                 .iter_mut()
                 .find(|p| p.fact_key == fact_key)
             {
+                let old_epoch = entry.epoch;
                 entry.epoch = epoch;
                 entry.bit_key = bit_key;
                 entry.payload = payload_arc;
+                if let Some(ref mut eng) = node.local_engine {
+                    let old_fid = format!("priv:{:016x}:{old_epoch}", fact_key.0);
+                    let _ = eng.delete(&old_fid);
+                }
             } else {
+                while node.private_entries.len() >= max_priv {
+                    let evicted = node.private_entries.remove(0);
+                    if let Some(ref mut eng) = node.local_engine {
+                        let old_fid =
+                            format!("priv:{:016x}:{}", evicted.fact_key.0, evicted.epoch);
+                        let _ = eng.delete(&old_fid);
+                    }
+                }
                 node.private_entries.push(PrivateEntry {
                     fact_key,
                     epoch,
@@ -801,7 +821,10 @@ impl SenseMesh {
         }
 
         // Shared (Group / Public) write registered in the MESI directory.
-        let prev_epoch = self.directory.get(fact_key).map(|l| l.current_epoch);
+        let prev_info = self
+            .directory
+            .get(fact_key)
+            .map(|l| (l.current_epoch, l.scope));
         let Some((epoch, stale_sharers)) = self.directory.register_write(fact_key, author, scope)
         else {
             return Err(MeshError::NotOwner {
@@ -811,7 +834,7 @@ impl SenseMesh {
         };
         let is_supersede = epoch > 1;
 
-        if let Some(old_ep) = prev_epoch {
+        if let Some((old_ep, _)) = prev_info {
             let _ = self.graph.remove(fact_key, old_ep);
             self.dead_epochs_since_gc = self.dead_epochs_since_gc.saturating_add(1);
         }
@@ -831,10 +854,12 @@ impl SenseMesh {
                 .upsert(fact_key, epoch, author, scope, &payload_arc);
         }
 
-        // MESI invalidation on supersede
+        // MESI invalidation on supersede: propagate retraction under the PREVIOUS scope so
+        // scope narrowing (e.g. Public -> Group) invalidates stale copies held outside the group.
         let mut invalidated_agents = 0usize;
         if is_supersede && self.cfg.enable_mesi {
             let old_tomb = epoch.saturating_sub(1);
+            let retr_scope = prev_info.map_or(scope, |(_, prev_scope)| prev_scope);
             match self.cfg.coherence_mode {
                 CoherenceMode::DirectoryPush => {
                     for sharer in stale_sharers {
@@ -848,11 +873,11 @@ impl SenseMesh {
                         }
                     }
                     // Also push one retraction envelope for any peer that received in-flight gossip.
-                    let retr = GossipEnvelope::new_retraction(fact_key, old_tomb, author, scope);
+                    let retr = GossipEnvelope::new_retraction(fact_key, old_tomb, author, retr_scope);
                     self.agents[ai].queue_retraction(retr);
                 }
                 CoherenceMode::GossipRetraction => {
-                    let retr = GossipEnvelope::new_retraction(fact_key, old_tomb, author, scope);
+                    let retr = GossipEnvelope::new_retraction(fact_key, old_tomb, author, retr_scope);
                     self.agents[ai].tombstones.record(fact_key, old_tomb);
                     self.agents[ai].queue_retraction(retr);
                 }
@@ -948,14 +973,30 @@ impl SenseMesh {
         }
         let prev_epoch = self.directory.get(fact_key).map(|l| l.current_epoch);
         let Some((tomb_epoch, scope, affected)) = self.directory.retract(fact_key, author) else {
-            return Err(if prev_epoch.is_some() {
-                MeshError::NotOwner {
+            if prev_epoch.is_some() {
+                return Err(MeshError::NotOwner {
                     fact_key,
                     requester: author,
+                });
+            }
+            // Support retracting the author's own Scope::Private fact cleanly.
+            if let Some(pos) = self.agents[ai]
+                .private_entries
+                .iter()
+                .position(|p| p.fact_key == fact_key)
+            {
+                let removed = self.agents[ai].private_entries.swap_remove(pos);
+                if let Some(ref mut eng) = self.agents[ai].local_engine {
+                    let fid = format!("priv:{:016x}:{}", removed.fact_key.0, removed.epoch);
+                    let _ = eng.delete(&fid);
                 }
-            } else {
-                MeshError::FactNotFound(fact_key)
-            });
+                return Ok(RetractResult {
+                    fact_key,
+                    tombstone_epoch: removed.epoch,
+                    invalidated_agents: 1,
+                });
+            }
+            return Err(MeshError::FactNotFound(fact_key));
         };
 
         if let Some(old_ep) = prev_epoch {
@@ -1435,10 +1476,14 @@ impl SenseMesh {
                 let reporter_bad = self.agents[ri].trust.peer_bad_count(sender);
 
                 // Defense A: Ignore complaints from already quarantined or net-negative reporters.
+                // Count as a slander drop only for direct accusations originated by the muted peer
+                // (`hop_count == 0`), not passive relays of third-party antibodies (`hop_count > 0`).
                 if reporter_trust < self.cfg.trust.quarantine_peer_thresh
                     || reporter_bad > reporter_ok
                 {
-                    report.slander_drops = report.slander_drops.saturating_add(1);
+                    if env.hop_count == 0 {
+                        report.slander_drops = report.slander_drops.saturating_add(1);
+                    }
                     return;
                 }
 
@@ -1459,9 +1504,14 @@ impl SenseMesh {
                     .iter()
                     .any(|s| s.env.origin() == accused && s.corroborations >= 2);
 
-                let is_locally_verified = accused == receiver
+                let receiver_is_auth_owner = accused == receiver
+                    && self
+                        .directory
+                        .get(fk)
+                        .is_some_and(|l| l.owner == receiver && !l.retracted);
+                let is_locally_verified = receiver_is_auth_owner
                     || accused_has_verified_slot
-                    || slot_info.is_some_and(|(ver, _, orig)| ver || orig == receiver);
+                    || slot_info.is_some_and(|(ver, _, _)| ver);
                 if is_locally_verified {
                     self.agents[ri]
                         .trust
@@ -1478,6 +1528,11 @@ impl SenseMesh {
                     self.agents[ri].queue_retraction(counter);
                     report.slander_drops = report.slander_drops.saturating_add(1);
                     report.slander_backfires = report.slander_backfires.saturating_add(1);
+                    return;
+                }
+                if accused == receiver {
+                    // Unverified/Byzantine origin receiving an honest complaint against itself
+                    // must neither self-blame nor count it as a slander drop/backfire.
                     return;
                 }
 
@@ -1506,7 +1561,7 @@ impl SenseMesh {
                         || (rep_count >= 4 && weighted_votes >= 2.60 && slot_info.is_some())
                 };
                 if !quorum_met {
-                    report.slander_drops = report.slander_drops.saturating_add(1);
+                    report.quorum_pending = report.quorum_pending.saturating_add(1);
                     return;
                 }
 
@@ -1647,6 +1702,12 @@ impl SenseMesh {
         // 3b. Local-only refuted fact drop (NEVER triggers MESI snoop OwnerRetraction).
         if self.cfg.enable_trust && self.agents[ri].local_refuted.is_stale(fk, env.epoch) {
             report.trust_evictions = report.trust_evictions.saturating_add(1);
+            let oi = env.origin as usize;
+            if oi < self.agents.len() {
+                self.agents[oi].authored_envelopes_trust_evicted = self.agents[oi]
+                    .authored_envelopes_trust_evicted
+                    .saturating_add(1);
+            }
             return;
         }
 
@@ -1697,6 +1758,12 @@ impl SenseMesh {
         );
         if !verdict.accept {
             report.trust_evictions = report.trust_evictions.saturating_add(1);
+            let oi = env.origin as usize;
+            if oi < self.agents.len() {
+                self.agents[oi].authored_envelopes_trust_evicted = self.agents[oi]
+                    .authored_envelopes_trust_evicted
+                    .saturating_add(1);
+            }
             if local_conflict && env.origin() != receiver {
                 self.agents[ri].trust.record_causal_feedback(
                     env.origin(),
@@ -1731,6 +1798,12 @@ impl SenseMesh {
 
         if self.cfg.enable_mesi && self.cfg.coherence_mode == CoherenceMode::DirectoryPush {
             self.directory.record_sharer(fk, env.epoch, receiver);
+        }
+        let oi = env.origin as usize;
+        if oi < self.agents.len() {
+            self.agents[oi].authored_envelopes_accepted = self.agents[oi]
+                .authored_envelopes_accepted
+                .saturating_add(1);
         }
         report.envelopes_accepted = report.envelopes_accepted.saturating_add(1);
     }
@@ -1820,8 +1893,12 @@ impl SenseMesh {
         }
 
         // 3. Optional 2-hop associative expansion via `sense_core::MicroGraph` (fail-closed ACL).
+        // Expand a wider candidate window before ACL filtering so unauthorized foreign group
+        // secrets cannot crowd out legitimate 2-hop facts.
         if self.cfg.enable_2hop && !graph_anchors.is_empty() {
-            let expanded = self.graph.expand(&graph_anchors, 3);
+            let expand_window = 32usize.max(top_k.saturating_mul(8));
+            let expanded = self.graph.expand(&graph_anchors, expand_window);
+            let mut accepted_2hop = 0usize;
             for (fk, ep, origin, scope, hop_score) in expanded {
                 if !ScopePolicy::can_traverse_2hop(&reader_identity, origin, scope) {
                     self.scope_audit.blocked_2hop = self.scope_audit.blocked_2hop.saturating_add(1);
@@ -1853,6 +1930,10 @@ impl SenseMesh {
                         payload,
                         via_2hop: true,
                     });
+                    accepted_2hop += 1;
+                    if accepted_2hop >= 3 {
+                        break;
+                    }
                 }
             }
         }
@@ -1946,6 +2027,46 @@ impl SenseMesh {
         out
     }
 
+    /// Fetch a fact's payload for `reader` under fail-closed `ScopePolicy` enforcement.
+    ///
+    /// - `Scope::Private`: visible strictly to the owning `reader` from its local private L1 entries.
+    /// - `Scope::Group(g)`: visible strictly to members of group `g`.
+    /// - `Scope::Public`: visible to all agents.
+    pub fn get_payload(
+        &self,
+        reader: AgentId,
+        fact_key: FactKey,
+        epoch: u64,
+    ) -> Result<Option<Arc<str>>, MeshError> {
+        let Some(node) = self.agents.get(reader.0 as usize) else {
+            return Err(MeshError::UnknownAgent(reader));
+        };
+        if let Some(p) = node
+            .private_entries
+            .iter()
+            .find(|p| p.fact_key == fact_key && p.epoch == epoch)
+        {
+            return Ok(Some(Arc::clone(&p.payload)));
+        }
+        let Some(rec) = self.payloads.records.get(&(fact_key.0, epoch)) else {
+            return Ok(None);
+        };
+        if !ScopePolicy::can_read(&node.identity, rec.origin, rec.scope) {
+            return Ok(None);
+        }
+        Ok(Some(Arc::clone(&rec.payload)))
+    }
+
+    /// Return `(accepted_deliveries, trust_evicted_deliveries)` for envelopes authored by `origin`.
+    pub fn agent_delivery_counters(&self, origin: AgentId) -> (u64, u64) {
+        self.agents.get(origin.0 as usize).map_or((0, 0), |n| {
+            (
+                n.authored_envelopes_accepted,
+                n.authored_envelopes_trust_evicted,
+            )
+        })
+    }
+
     /// Return neighbor IDs of `agent`.
     pub fn agent_neighbors(&self, agent: AgentId) -> &[AgentId] {
         self.agents
@@ -1953,14 +2074,14 @@ impl SenseMesh {
             .map_or(&[], |n| n.neighbors.as_slice())
     }
 
-    /// Toggle MESI coherence or trust immunity dynamically (useful for interactive demos).
+    /// Toggle MESI coherence or trust immunity dynamically without discarding learned STE weights
+    /// or accumulated peer quarantines.
     pub fn set_runtime_modes(&mut self, enable_mesi: bool, enable_trust: bool) {
         self.cfg.enable_mesi = enable_mesi;
         self.cfg.enable_trust = enable_trust;
-        let mut tc = self.cfg.trust;
-        tc.enabled = enable_trust;
+        self.cfg.trust.enabled = enable_trust;
         for a in &mut self.agents {
-            a.trust = TrustController::new(tc);
+            a.trust.set_enabled(enable_trust);
         }
     }
 
@@ -2075,6 +2196,7 @@ impl AgentNode {
         slots: Vec<AgentSlot>,
         private_entries: Vec<PrivateEntry>,
         tombstones: TombstoneTable,
+        local_refuted: TombstoneTable,
         retraction_outbox: Vec<GossipEnvelope>,
         neighbors: Vec<AgentId>,
         trust: TrustController,
@@ -2092,8 +2214,8 @@ impl AgentNode {
             identity,
             slots,
             private_entries,
-            local_refuted: TombstoneTable::new(tombstones.max_entries()),
             tombstones,
+            local_refuted,
             retraction_outbox,
             neighbors,
             trust,
@@ -2101,6 +2223,8 @@ impl AgentNode {
             gossip_cursor,
             next_private_epoch,
             pending_accusations: Vec::new(),
+            authored_envelopes_accepted: 0,
+            authored_envelopes_trust_evicted: 0,
         }
     }
 }

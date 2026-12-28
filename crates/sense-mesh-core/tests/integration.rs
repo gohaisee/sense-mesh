@@ -963,4 +963,268 @@ fn soak_50k_ops_gc_keeps_memory_flat_and_preserves_live_facts() {
     }
 }
 
+#[test]
+fn honest_refutation_quorum_pending_never_inflates_slander_drops() {
+    let mut mesh = build_swarm(
+        30,
+        3,
+        MeshConfig {
+            coherence_mode: CoherenceMode::GossipRetraction,
+            enable_mesi: true,
+            enable_trust: true,
+            seed: 3101,
+            ..MeshConfig::default()
+        },
+    );
+    let mut rng = DeterministicRng::new(3101);
+    let v_bad = rng.next_unit_vec();
+    let k_bad = FactKey::from_name("honest:refute:fake");
+
+    // Liar injects a bogus claim; healthy agents verify it as false and emit honest
+    // PeerImmuneRetraction votes. Zero slander occurs, so slander_drops must remain 0.
+    mesh.inject_byzantine_claim(AgentId(29), k_bad, Scope::Public, &v_bad, "fake claim", 1)
+        .unwrap();
+    for _ in 0..5 {
+        mesh.tick_gossip();
+    }
+    for h in 0..10u32 {
+        let _ = mesh.report_verification(AgentId(h), k_bad, 1, false);
+    }
+    let mut pending_total = 0u64;
+    for _ in 0..4 {
+        let rep = mesh.tick_gossip();
+        pending_total = pending_total.saturating_add(rep.quorum_pending);
+    }
+    assert!(
+        pending_total > 0,
+        "expected honest single-vote quorum_pending > 0"
+    );
+    assert_eq!(
+        mesh.stats().total_slander_drops,
+        0,
+        "honest quorum_pending must never increment slander_drops"
+    );
+}
+
+#[test]
+fn set_runtime_modes_preserves_learned_ste_weights_and_quarantines() {
+    let mut mesh = build_swarm(
+        16,
+        2,
+        MeshConfig {
+            enable_mesi: true,
+            enable_trust: true,
+            seed: 3102,
+            ..MeshConfig::default()
+        },
+    );
+    let mut rng = DeterministicRng::new(3102);
+    let v_bad = rng.next_unit_vec();
+    let k_bad = FactKey::from_name("ste:persist:bad");
+
+    mesh.inject_byzantine_claim(AgentId(15), k_bad, Scope::Public, &v_bad, "poison", 1)
+        .unwrap();
+    for _ in 0..5 {
+        mesh.tick_gossip();
+    }
+    for h in 0..15u32 {
+        let _ = mesh.report_verification(AgentId(h), k_bad, 1, false);
+    }
+
+    let before = mesh.stats();
+    assert!(before.total_ste_updates > 0);
+    assert!(before.quarantined_peer_links > 0);
+    let score_before = mesh.peer_trust_score(AgentId(0), AgentId(15));
+
+    // Toggle MESI off and back on: STE weights and peer quarantines must survive intact.
+    mesh.set_runtime_modes(false, true);
+    mesh.set_runtime_modes(true, true);
+
+    let after = mesh.stats();
+    assert_eq!(after.total_ste_updates, before.total_ste_updates);
+    assert_eq!(after.quarantined_peer_links, before.quarantined_peer_links);
+    assert_eq!(mesh.peer_trust_score(AgentId(0), AgentId(15)), score_before);
+}
+
+#[test]
+fn scope_narrowing_public_to_group_invalidates_outsiders_in_gossip_retraction() {
+    let mut mesh = build_swarm(
+        40,
+        4,
+        MeshConfig {
+            coherence_mode: CoherenceMode::GossipRetraction,
+            retraction_fanout: 6,
+            seed: 3103,
+            ..MeshConfig::default()
+        },
+    );
+    let mut rng = DeterministicRng::new(3103);
+    let v = rng.next_unit_vec();
+    let fk = FactKey::from_name("scope:narrow:secret");
+
+    // Epoch 1 is Public -> spreads to all 4 groups
+    mesh.write(AgentId(0), fk, Scope::Public, &v, "public v1")
+        .unwrap();
+    for _ in 0..10 {
+        mesh.tick_gossip();
+    }
+    let outsiders_before = (0..40u32)
+        .filter(|&i| (i % 4) != 0 && mesh.agent_has_live_fact(AgentId(i), fk).is_some())
+        .count();
+    assert!(
+        outsiders_before >= 20,
+        "expected >=20 outsiders with public v1, got {outsiders_before}"
+    );
+
+    // Epoch 2 narrows scope Public -> Group(0). Retraction for epoch 1 must travel under
+    // previous Public scope so outsiders drop stale epoch 1.
+    let res = mesh
+        .write(AgentId(0), fk, Scope::Group(GroupId(0)), &v, "group0 only v2")
+        .unwrap();
+    assert_eq!(res.epoch, 2);
+    for _ in 0..12 {
+        mesh.tick_gossip();
+    }
+
+    let outsiders_stale = (0..40u32)
+        .filter(|&i| (i % 4) != 0 && mesh.agent_has_live_fact(AgentId(i), fk).is_some())
+        .count();
+    assert_eq!(
+        outsiders_stale, 0,
+        "outsiders retained stale epoch 1 after Public->Group narrowing"
+    );
+
+    // Group 0 members receive the narrowed epoch 2 fact
+    let g0_v2 = (0..40u32)
+        .filter(|&i| {
+            (i % 4) == 0 && mesh.agent_has_live_fact(AgentId(i), fk).is_some_and(|(ep, _)| ep == 2)
+        })
+        .count();
+    assert!(g0_v2 >= 8, "expected >=8 Group 0 members with epoch 2, got {g0_v2}");
+}
+
+#[test]
+fn private_fact_retract_and_bounded_capacity() {
+    let mut mesh = build_swarm(
+        4,
+        2,
+        MeshConfig {
+            agent_l1_capacity: 4,
+            seed: 3104,
+            ..MeshConfig::default()
+        },
+    );
+    let mut rng = DeterministicRng::new(3104);
+    let v0 = rng.next_unit_vec();
+    let k0 = FactKey::from_name("priv:retract:0");
+
+    mesh.write(AgentId(0), k0, Scope::Private, &v0, "my private secret")
+        .unwrap();
+    assert!(mesh.agent_has_live_fact(AgentId(0), k0).is_some());
+
+    // Non-owner cannot retract agent 0's private fact
+    assert_eq!(
+        mesh.retract(AgentId(1), k0),
+        Err(MeshError::FactNotFound(k0))
+    );
+    // Author retracts own private fact cleanly
+    let r = mesh.retract(AgentId(0), k0).unwrap();
+    assert_eq!(r.invalidated_agents, 1);
+    assert!(mesh.agent_has_live_fact(AgentId(0), k0).is_none());
+    assert!(mesh.query_agent(AgentId(0), &v0, 5).unwrap().is_empty());
+
+    // Writing > agent_l1_capacity (4) distinct private facts evicts oldest and keeps bound
+    for i in 0..10u32 {
+        let vi = rng.next_unit_vec();
+        let ki = FactKey::from_name(&format!("priv:cap:{i}"));
+        mesh.write(AgentId(0), ki, Scope::Private, &vi, format!("note {i}"))
+            .unwrap();
+    }
+    let priv_count = mesh
+        .agent_live_slots(AgentId(0))
+        .into_iter()
+        .filter(|s| s.3 == Scope::Private)
+        .count();
+    assert!(
+        priv_count <= 4,
+        "private_entries exceeded agent_l1_capacity (4): got {priv_count}"
+    );
+}
+
+#[test]
+fn two_hop_recall_survives_five_foreign_group_secrets() {
+    let mut mesh = SenseMesh::new(MeshConfig {
+        enable_2hop: true,
+        seed: 3105,
+        ..MeshConfig::default()
+    });
+    let g0_reader = mesh.add_agent(GroupId(0)).unwrap();
+    let g1_secret_owner = mesh.add_agent(GroupId(1)).unwrap();
+    let pub_owner = mesh.add_agent(GroupId(0)).unwrap();
+
+    let mut rng = DeterministicRng::new(3105);
+    let v_anchor = rng.next_unit_vec();
+    let v_target = rng.next_unit_vec();
+    let k_anchor = FactKey::from_name("2hop:anchor");
+    let k_target = FactKey::from_name("2hop:legit_public");
+
+    // Anchor held by Group 0 reader shares rare entities `quantum.bridge.v9` and `alpha.relay.v9`
+    mesh.write(
+        g0_reader,
+        k_anchor,
+        Scope::Public,
+        &v_anchor,
+        "Gateway anchor connects to `quantum.bridge.v9` and `alpha.relay.v9` pipeline.",
+    )
+    .unwrap();
+
+    // 5 foreign Group(1) secrets match BOTH entities so they strictly outrank the legitimate
+    // Public fact in raw MicroGraph score (and would fill all 3 raw slots without post-ACL window).
+    for i in 0..5u32 {
+        let vf = rng.next_unit_vec();
+        mesh.write(
+            g1_secret_owner,
+            FactKey::from_name(&format!("2hop:foreign_secret:{i}")),
+            Scope::Group(GroupId(1)),
+            &vf,
+            format!("Classified faction1 doc {i} on `quantum.bridge.v9` and `alpha.relay.v9`."),
+        )
+        .unwrap();
+    }
+
+    // 1 legitimate Public 2-hop target sharing `quantum.bridge.v9`
+    mesh.write(
+        pub_owner,
+        k_target,
+        Scope::Public,
+        &v_target,
+        "Public runbook for `quantum.bridge.v9` failover procedure.",
+    )
+    .unwrap();
+
+    // Add 48 unrelated background documents so MicroGraph's IDF hub gate allows df=7 (<= 15% of 55)
+    for d in 0..48u32 {
+        let vd = rng.next_unit_vec();
+        mesh.write(
+            pub_owner,
+            FactKey::from_name(&format!("2hop:noise:{d}")),
+            Scope::Public,
+            &vd,
+            format!("Unrelated service note `svc.noise.{d}` for cluster maintenance."),
+        )
+        .unwrap();
+    }
+
+    let hits = mesh.query_agent(g0_reader, &v_anchor, 5).unwrap();
+    assert!(
+        hits.iter().all(|h| h.scope != Scope::Group(GroupId(1))),
+        "foreign Group(1) secret leaked via 2-hop!"
+    );
+    assert!(
+        hits.iter().any(|h| h.fact_key == k_target && h.via_2hop),
+        "legitimate Public 2-hop fact was crowded out by foreign secrets: {hits:?}"
+    );
+}
+
+
 

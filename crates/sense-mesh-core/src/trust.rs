@@ -1,12 +1,12 @@
 //! Local online 1.58-bit STE trust controller for Byzantine and hallucinating agent immunity.
 //!
-//! Each agent maintains an independent, zero-GPU, multiplication-free two-head 1.58-bit ternary
-//! classifier:
-//! - Key-Cluster Head (`16 -> 8 -> 1`, 152 trits): operates on 16 signed nibble projections of
-//!   the 64D 1.58-bit `BitPointer` key with its own absmean quantization scale `g_key` so
-//!   poisoned semantic clusters are detected even from previously unseen Byzantine peers.
-//! - Peer/Context Head (`8 -> 1`, 8 trits): operates on origin reputation, conflict, hop, and
-//!   corroboration signals with an independent quantization scale `g_meta`.
+//! Each agent maintains an independent, zero-GPU, multiplication-free architecture combining:
+//! - **152-trit Online 1.58-bit STE Key-Cluster Head** (`16 -> 1` linear + `16 -> 8 -> 1` ReLU):
+//!   operates on 16 signed nibble projections of the 64D 1.58-bit `BitPointer` key with absmean
+//!   quantization scales (`g_key`, `g1`, `g2`) so correlated poisoned semantic clusters are caught
+//!   at the gate even from previously unseen Byzantine peers.
+//! - **Analytical Beta Reputation Prior**: bounded float prior over per-peer causal Beta trust
+//!   `(ok + 2) / (ok + 2*bad + 3)`, bad ratio, corroborations, and local contradiction signals.
 //!
 //! All updates are strictly causal (post-acceptance MESI retraction blame, local contradiction,
 //! and verification outcomes) with zero central moderation and zero future label leakage.
@@ -99,19 +99,17 @@ impl PeerTrustRecord {
     }
 }
 
-/// Plain snapshot view of a [`TrustController`]'s learned 1.58-bit STE weights.
+/// Plain snapshot view of a [`TrustController`]'s learned 152-trit 1.58-bit STE weights.
 pub(crate) struct TrustWeightsSnapshot {
     pub(crate) wk_t: [i8; TRUST_KEY_DIM],
     pub(crate) w1_t: [i8; TRUST_HIDDEN_DIM * TRUST_KEY_DIM],
     pub(crate) w2_t: [i8; TRUST_HIDDEN_DIM],
-    pub(crate) wm_t: [i8; TRUST_META_DIM],
-    pub(crate) scales: [f32; 4],
+    pub(crate) scales: [f32; 3],
     pub(crate) b1: [f32; TRUST_HIDDEN_DIM],
     pub(crate) biases: [f32; 2],
     pub(crate) wk_lat: [f32; TRUST_KEY_DIM],
     pub(crate) w1_lat: [f32; TRUST_HIDDEN_DIM * TRUST_KEY_DIM],
     pub(crate) w2_lat: [f32; TRUST_HIDDEN_DIM],
-    pub(crate) wm_lat: [f32; TRUST_META_DIM],
 }
 
 /// Decision returned by [`TrustController::evaluate_envelope`].
@@ -185,11 +183,11 @@ pub fn extract_trust_features(
     (kf, mf)
 }
 
-/// Per-agent online two-head 1.58-bit STE trust model + lazy bounded peer reputation table.
+/// Per-agent 152-trit online 1.58-bit STE key-cluster classifier + analytical Beta reputation prior.
 #[derive(Debug, Clone)]
 pub struct TrustController {
     cfg: TrustConfig,
-    // Head A: 1.58-bit Key-Cluster STE classifier (16 -> 8 -> 1, own scales g_key/g1/g2)
+    // 152-trit 1.58-bit Key-Cluster STE Head (16 -> 1 linear + 16 -> 8 -> 1 ReLU, scales g_key/g1/g2)
     wk_t: [i8; TRUST_KEY_DIM],
     w1_t: [i8; TRUST_HIDDEN_DIM * TRUST_KEY_DIM],
     w2_t: [i8; TRUST_HIDDEN_DIM],
@@ -202,10 +200,6 @@ pub struct TrustController {
     wk_lat: [f32; TRUST_KEY_DIM],
     w1_lat: [f32; TRUST_HIDDEN_DIM * TRUST_KEY_DIM],
     w2_lat: [f32; TRUST_HIDDEN_DIM],
-    // Head B: auxiliary ternary meta head
-    wm_t: [i8; TRUST_META_DIM],
-    wm_lat: [f32; TRUST_META_DIM],
-    g_meta: f32,
     // Lazy bounded per-peer reputation table (empty until causal feedback occurs -> 0 B idle)
     peers: Vec<PeerTrustRecord>,
     pub total_ste_updates: u64,
@@ -215,19 +209,6 @@ pub struct TrustController {
 
 impl TrustController {
     pub fn new(cfg: TrustConfig) -> Self {
-        let mut wm_t = [0i8; TRUST_META_DIM];
-        wm_t[0] = 1; // origin trust
-        wm_t[1] = 1; // negative origin bad ratio
-        wm_t[3] = 1; // corroborations
-        wm_t[4] = 1; // local consistency
-        wm_t[7] = 1; // origin trust polarity
-
-        let g_meta = 0.70f32;
-        let mut wm_lat = [0.0f32; TRUST_META_DIM];
-        for (dst, &w) in wm_lat.iter_mut().zip(wm_t.iter()) {
-            *dst = f32::from(w) * g_meta;
-        }
-
         // Sparse deterministic symmetry-breaking seed for the key-cluster hidden layer
         let mut w1_t = [0i8; TRUST_HIDDEN_DIM * TRUST_KEY_DIM];
         for r in 0..TRUST_HIDDEN_DIM {
@@ -269,9 +250,6 @@ impl TrustController {
             wk_lat: [0.0; TRUST_KEY_DIM],
             w1_lat,
             w2_lat,
-            wm_t,
-            wm_lat,
-            g_meta,
             peers: Vec::new(),
             total_ste_updates: 0,
             total_evicted: 0,
@@ -282,6 +260,12 @@ impl TrustController {
     #[inline]
     pub fn is_enabled(&self) -> bool {
         self.cfg.enabled
+    }
+
+    /// Enable or disable trust gating without erasing learned STE weights or peer quarantines.
+    #[inline]
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.cfg.enabled = enabled;
     }
 
     /// Look up the current smoothed Beta trust score for `peer` (`0.667` for unseen peers).
@@ -374,7 +358,8 @@ impl TrustController {
         &mut self.peers[last]
     }
 
-    /// Multiplication-free two-head 1.58-bit ternary forward pass via `sense_core::simd::ternary_dot_addsub`.
+    /// Multiplication-free 152-trit 1.58-bit STE key-cluster forward pass
+    /// (`sense_core::simd::ternary_dot_addsub`) combined with the analytical Beta reputation prior.
     #[inline]
     pub fn predict(&self, kf: &[f32; TRUST_KEY_DIM], mf: &[f32; TRUST_META_DIM]) -> f32 {
         // Quantize key-cluster activations to INT8 for multiplication-free ternary add/sub
@@ -561,11 +546,12 @@ impl TrustController {
         }
     }
 
-    /// Zero-allocation online 1.58-bit Straight-Through Estimator (STE) micro-step.
+    /// Zero-allocation online 1.58-bit Straight-Through Estimator (STE) micro-step on the
+    /// 152-trit key-cluster head (`16 -> 1` + `16 -> 8 -> 1`).
     pub fn ste_micro_step(
         &mut self,
         raw_k: &[f32; TRUST_KEY_DIM],
-        raw_m: &[f32; TRUST_META_DIM],
+        _raw_m: &[f32; TRUST_META_DIM],
         target: f32,
         weight: f32,
     ) {
@@ -580,16 +566,8 @@ impl TrustController {
                 0.0
             };
         }
-        let mut mf = [0.0f32; TRUST_META_DIM];
-        for (dst, &raw) in mf.iter_mut().zip(raw_m.iter()) {
-            *dst = if raw.is_finite() {
-                raw.clamp(-4.0, 4.0)
-            } else {
-                0.0
-            };
-        }
 
-        // Forward with active ternary weights
+        // Forward with active 1.58-bit ternary weights
         let mut dot_k = 0.0f32;
         for (&xi, &w) in kf.iter().zip(self.wk_t.iter()) {
             dot_k += xi * f32::from(w);
@@ -617,23 +595,13 @@ impl TrustController {
         let z_key = (z_key_lin + 0.5 * z_key_nl).clamp(-16.0, 16.0);
         let p_key = 1.0 / (1.0 + (-z_key).exp());
 
-        let mut dot_m = 0.0f32;
-        for (&xi, &w) in mf.iter().zip(self.wm_t.iter()) {
-            dot_m += xi * f32::from(w);
-        }
-        let z_meta = (dot_m * self.g_meta).clamp(-16.0, 16.0);
-        let p_meta = 1.0 / (1.0 + (-z_meta).exp());
-
-        // Decoupled per-head BCE gradients prevent peer metadata from explaining away the
-        // Key-Cluster STE gradient (so unseen Byzantine peers in the same cluster are caught).
         let dz_key = (weight * (p_key - target)).clamp(-self.cfg.grad_clip, self.cfg.grad_clip);
-        let dz_meta = (weight * (p_meta - target)).clamp(-self.cfg.grad_clip, self.cfg.grad_clip);
         let lr = self.cfg.lr;
         let decay = self.cfg.anchor_decay;
         let w_max = self.cfg.w_max;
 
-        // 1. Update Key-Cluster 1.58-bit STE Head (zero global bias collapse: b_key stays 0.0 so
-        // orthogonal healthy topics are unaffected even under heavy negative attack streams!)
+        // Update Key-Cluster 1.58-bit STE Head (b_key and b2 stay 0.0 so orthogonal healthy
+        // topics are unaffected even under heavy negative attack streams).
         self.b_key = 0.0;
         for (dst, &xi) in self.wk_lat.iter_mut().zip(kf.iter()) {
             let g = (dz_key * xi).clamp(-self.cfg.grad_clip, self.cfg.grad_clip);
@@ -663,22 +631,18 @@ impl TrustController {
             }
         }
 
-        // 2. Keep auxiliary meta ternary weights synchronized cleanly
-        let _ = dz_meta;
         self.g_key = quantize_absmean(&self.wk_lat, &mut self.wk_t);
         self.g1 = quantize_absmean(&self.w1_lat, &mut self.w1_t);
         self.g2 = quantize_absmean(&self.w2_lat, &mut self.w2_t);
-        self.g_meta = quantize_absmean(&self.wm_lat, &mut self.wm_t);
         self.total_ste_updates = self.total_ste_updates.saturating_add(1);
     }
 
-    /// Verify all active weights remain strictly ternary `{-1, 0, +1}`.
+    /// Verify all 152 active weights remain strictly ternary `{-1, 0, +1}`.
     pub fn weights_are_ternary(&self) -> bool {
         self.wk_t
             .iter()
             .chain(self.w1_t.iter())
             .chain(self.w2_t.iter())
-            .chain(self.wm_t.iter())
             .all(|&w| (-1..=1).contains(&w))
     }
 
@@ -700,14 +664,12 @@ impl TrustController {
             wk_t: self.wk_t,
             w1_t: self.w1_t,
             w2_t: self.w2_t,
-            wm_t: self.wm_t,
-            scales: [self.g_key, self.g1, self.g2, self.g_meta],
+            scales: [self.g_key, self.g1, self.g2],
             b1: self.b1,
             biases: [self.b_key, self.b2],
             wk_lat: self.wk_lat,
             w1_lat: self.w1_lat,
             w2_lat: self.w2_lat,
-            wm_lat: self.wm_lat,
         }
     }
 
@@ -717,14 +679,12 @@ impl TrustController {
         wk_t: [i8; TRUST_KEY_DIM],
         w1_t: [i8; TRUST_HIDDEN_DIM * TRUST_KEY_DIM],
         w2_t: [i8; TRUST_HIDDEN_DIM],
-        wm_t: [i8; TRUST_META_DIM],
-        scales: [f32; 4],
+        scales: [f32; 3],
         b1: [f32; TRUST_HIDDEN_DIM],
         biases: [f32; 2],
         wk_lat: [f32; TRUST_KEY_DIM],
         w1_lat: [f32; TRUST_HIDDEN_DIM * TRUST_KEY_DIM],
         w2_lat: [f32; TRUST_HIDDEN_DIM],
-        wm_lat: [f32; TRUST_META_DIM],
         peers: Vec<PeerTrustRecord>,
         total_ste_updates: u64,
         total_evicted: u64,
@@ -734,7 +694,6 @@ impl TrustController {
             .iter()
             .chain(w1_t.iter())
             .chain(w2_t.iter())
-            .chain(wm_t.iter())
             .all(|&w| (-1..=1).contains(&w));
         if !all_ternary {
             return None;
@@ -746,7 +705,6 @@ impl TrustController {
             .chain(wk_lat.iter())
             .chain(w1_lat.iter())
             .chain(w2_lat.iter())
-            .chain(wm_lat.iter())
             .all(|f| f.is_finite());
         if !all_finite {
             return None;
@@ -765,9 +723,6 @@ impl TrustController {
             wk_lat,
             w1_lat,
             w2_lat,
-            wm_t,
-            wm_lat,
-            g_meta: scales[3],
             peers,
             total_ste_updates,
             total_evicted,

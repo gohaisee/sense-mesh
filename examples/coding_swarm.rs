@@ -4,7 +4,7 @@
 #![deny(unsafe_code)]
 
 use sense_mesh_core::{
-    AgentId, CoherenceMode, DeterministicRng, FactKey, GroupId, MeshConfig, Scope, SenseMesh,
+    AgentId, CoherenceMode, FactKey, GroupId, MeshConfig, Scope, SenseMesh, hash_text_64,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -58,12 +58,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mesh.connect_peers(AgentId(a), AgentId(b))?;
     }
 
-    let mut rng = DeterministicRng::new(2026);
-    let v_contract = rng.next_unit_vec();
-    let v_ledger = rng.next_unit_vec();
-    let v_commerce = rng.next_unit_vec();
-    let v_private = rng.next_unit_vec();
-
     let billing = AgentId(2);
     let ledger = AgentId(3);
     let gateway = AgentId(0);
@@ -74,43 +68,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let k_commerce_plan = FactKey::from_name("spec:commerce:retry_budget");
     let k_private_draft = FactKey::from_name("draft:billing:local_debug_key");
 
+    let p_contract_v1 = "ChargeRequest v1: amount_cents:i64 published to `billing.settlement.v2`.";
+    let p_contract_v2 = "ChargeRequest v2: amount_minor:i64, currency:String, idempotency_key:String on `billing.settlement.v2`.";
+    let p_ledger = "Consumer of `billing.settlement.v2` requires strict 72h idempotency key retention.";
+    let p_commerce = "Commerce internal: cap payment retries at 3 with exponential backoff.";
+    let p_private = "Local scratchpad: staging API test token sk_test_local_only.";
+
     // 1. Agents publish Public API contracts, Group specs, and Private local drafts
+    // using zero-dep deterministic text SimHash embeddings (no shared random vector handle).
     mesh.write(
         billing,
         k_contract,
         Scope::Public,
-        &v_contract,
-        "ChargeRequest v1: amount_cents:i64 published to `billing.settlement.v2`.",
+        &hash_text_64(p_contract_v1),
+        p_contract_v1,
     )?;
     mesh.write(
         ledger,
         k_ledger_rule,
         Scope::Public,
-        &v_ledger,
-        "Consumer of `billing.settlement.v2` requires strict 72h idempotency key retention.",
+        &hash_text_64(p_ledger),
+        p_ledger,
     )?;
     mesh.write(
         billing,
         k_commerce_plan,
         Scope::Group(team_commerce),
-        &v_commerce,
-        "Commerce internal: cap payment retries at 3 with exponential backoff.",
+        &hash_text_64(p_commerce),
+        p_commerce,
     )?;
     mesh.write(
         billing,
         k_private_draft,
         Scope::Private,
-        &v_private,
-        "Local scratchpad: staging API test token sk_test_local_only.",
+        &hash_text_64(p_private),
+        p_private,
     )?;
 
     for _ in 0..6 {
         mesh.tick_gossip();
     }
 
+    let q_charge_v1 = hash_text_64("ChargeRequest billing amount_cents");
     println!("=== Before Contract Supersede ===");
     for &(name, id) in &agents {
-        let hits = mesh.query_agent(id, &v_contract, 3)?;
+        let hits = mesh.query_agent(id, &q_charge_v1, 3)?;
         if let Some(top) = hits.first() {
             println!(
                 "  {name:14} sees epoch={} (2hop={}): {}",
@@ -123,8 +125,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sup = mesh.supersede(
         billing,
         k_contract,
-        &v_contract,
-        "ChargeRequest v2: amount_minor:i64, currency:String, idempotency_key:String on `billing.settlement.v2`.",
+        &hash_text_64(p_contract_v2),
+        p_contract_v2,
     )?;
     println!(
         "\n=== Billing Superseded Contract -> epoch={} (MESI invalidated {} agents instantly) ===",
@@ -146,9 +148,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mesh.tick_gossip();
     }
 
-    // 3. Verify 2-hop impact discovery on gateway + zero privacy leaks on analytics
-    let gw_hits = mesh.query_agent(gateway, &v_contract, 5)?;
-    println!("\n=== Gateway Query (1-Hop Contract + 2-Hop Ledger Invariant) ===");
+    // 3. Gateway searches with a natural text query ("ChargeRequest billing idempotency")
+    let q_gateway = hash_text_64("ChargeRequest billing idempotency");
+    let gw_hits = mesh.query_agent(gateway, &q_gateway, 5)?;
+    println!("\n=== Gateway Text Query: \"ChargeRequest billing idempotency\" ===");
     for h in &gw_hits {
         println!(
             "  epoch={} via_2hop={:<5} score={:.3} | {}",
@@ -156,8 +159,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let analytics_priv = mesh.query_agent(analytics, &v_private, 3)?;
-    let analytics_comm = mesh.query_agent(analytics, &v_commerce, 3)?;
+    let analytics_priv = mesh.query_agent(analytics, &hash_text_64("staging API test token"), 3)?;
+    let analytics_comm = mesh.query_agent(analytics, &hash_text_64("commerce payment retries backoff"), 3)?;
     let st = mesh.stats();
     println!("\n=== Privacy & Mesh Audit ===");
     println!("  Private draft leaks to analytics:  {}", analytics_priv.len());
