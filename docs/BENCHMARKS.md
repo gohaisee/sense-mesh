@@ -1,4 +1,4 @@
-# sense-mesh Benchmarks (v1.1.0)
+# sense-mesh Benchmarks (v1.2.0)
 
 All results below are reproduced by a single deterministic command with zero external databases, zero GPU, and zero LLM calls:
 
@@ -145,9 +145,9 @@ Per-agent 256-slot `TombstoneTable`s fill to capacity by 25K ops; across `25K ->
 
 ---
 
-## SMSH v3 Binary Snapshot Roundtrip
+## SMSH v4 Binary Snapshot Roundtrip
 
-1,000 agents with live L1 slots, monotonic `global_epoch`, read receipts, leases, file bindings, tombstones, local refutation tables, `(fact_key, epoch, origin)` shared payloads, and learned 152-trit 1.58-bit STE trust weights serialized to checksummed `SMSH v3` bytes (FNV-1a 32-bit integrity check) and reloaded from scratch.
+1,000 agents with live L1 slots, monotonic `global_epoch`, read receipts, leases, file bindings, key names, tombstones, local refutation tables, `(fact_key, epoch, origin)` shared payloads, and learned 152-trit 1.58-bit STE trust weights serialized to checksummed `SMSH v4` bytes (FNV-1a 32-bit integrity check, backward-compatible `v3` reader) and reloaded from scratch.
 
 | Metric | Value |
 |---|---:|
@@ -156,3 +156,22 @@ Per-agent 256-slot `TombstoneTable`s fill to capacity by 25K ops; across `25K ->
 | Save Latency | 4.37 ms |
 | Load + Verify Latency | 4.67 ms |
 | Bit-Exact STE Weight & Query Match | 100% |
+
+---
+
+## Live Subagent A/B Evaluation & CLI Hook Latency (v1.2.0)
+
+Evaluated on the release `sense-mesh` binary as isolated subprocesses (no in-memory mocks):
+
+- **3,000-fact `pre-edit` subprocess latency** (`state.smsh = 512 KB`, `<state>.llsc = 427 KB`, 10 files tracked via `post-read` + 5 contracts mirrored, 10 warm subprocess runs): **median `3.04 ms`**, **p95 `3.43 ms`**.
+- **Contention fail-open**: With an external process holding `flock` on both `<state>.lock` and `<state>.llsc.lock` for 2 s, `hook pre-edit` returned `{}` in **`152.9 ms`** and `hook post-read` in **`154.1 ms`** (`< 300 ms`).
+- **Live Go protocol A/B test (`spec.go` v1 -> v2 breaking upgrade mid-task + whitespace-only edit in `util.go`, zero manual MCP calls in Arm B)**:
+
+| Regime | Arm | External v2 Grader | Stale v1 Bugs Leaked | False Positives on `util.go` | Turns / Failed Cmds |
+|---|---|---:|---:|---:|---:|
+| Defensive re-read (3 tiny files) | `Arm A` (no mesh) | PASS | 0 | N/A | 10 / 0 |
+| Defensive re-read (3 tiny files) | `Arm B` (`LL/SC` hooks) | PASS | 0 | **0** | 16* / 0 |
+| Context-reuse (fast-edit from Step 1) | `Arm A` (no mesh) | **FAIL** (missing `PayloadCRC16`, own tests passed) | **2** (`writer.go`, `reader.go`) | N/A | 9 / 0 |
+| Context-reuse (fast-edit from Step 1) | `Arm B` (`LL/SC` hooks) | **PASS** (caught `spec.go` shift `27.9%` before edit) | **0** | **0** | 13* / 0 |
+
+*Note: In the subagent test harness, Arm B invoked the hook binary via explicit shell turns; in real Claude Code / Antigravity runtimes hooks execute out-of-band with 0 extra LLM turns when clean. Where an agent works on 2-3 local files and defensively re-reads every file (or checks a shared `NOTES.md`) before every edit, direct re-reading ties. `LL/SC` saves silent v1/v2 drift whenever agents reuse prior turn context (especially when the compiler and self-written unit tests still pass against stale constants) or coordinate across separate service directories.*
