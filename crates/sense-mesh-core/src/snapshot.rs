@@ -30,7 +30,7 @@ use crate::trust::{
 };
 
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"SMSH";
-pub const SNAPSHOT_VERSION: u8 = 3;
+pub const SNAPSHOT_VERSION: u8 = 4;
 
 // Strict OOM guards against hostile/corrupted length prefixes
 const MAX_SNAP_AGENTS: usize = 100_000;
@@ -256,6 +256,7 @@ fn write_trust_cfg(w: &mut Writer, tc: TrustConfig) {
     w.bool(tc.enabled);
     w.f32(tc.accept_thresh);
     w.f32(tc.quarantine_peer_thresh);
+    w.u32(tc.min_bad_for_quarantine);
     w.f32(tc.lr);
     w.f32(tc.anchor_decay);
     w.f32(tc.grad_clip);
@@ -263,10 +264,11 @@ fn write_trust_cfg(w: &mut Writer, tc: TrustConfig) {
     w.u32(tc.max_peers as u32);
 }
 
-fn read_trust_cfg(r: &mut Reader<'_>) -> Result<TrustConfig, SnapshotError> {
+fn read_trust_cfg(r: &mut Reader<'_>, version: u8) -> Result<TrustConfig, SnapshotError> {
     let enabled = r.bool()?;
     let accept_thresh = r.f32_finite()?;
     let quarantine_peer_thresh = r.f32_finite()?;
+    let min_bad_for_quarantine = if version >= 4 { r.u32()?.max(1) } else { 2 };
     let lr = r.f32_finite()?;
     let anchor_decay = r.f32_finite()?;
     let grad_clip = r.f32_finite()?;
@@ -276,6 +278,7 @@ fn read_trust_cfg(r: &mut Reader<'_>) -> Result<TrustConfig, SnapshotError> {
         enabled,
         accept_thresh,
         quarantine_peer_thresh,
+        min_bad_for_quarantine,
         lr,
         anchor_decay,
         grad_clip,
@@ -373,6 +376,13 @@ impl SenseMesh {
                 w.u64(p.epoch);
                 w.bytes(&p.bit_key);
                 w.str_val(&p.payload);
+                match &p.key_name {
+                    Some(kn) => {
+                        w.bool(true);
+                        w.str_val(kn);
+                    }
+                    None => w.bool(false),
+                }
             }
 
             // Read receipts (sorted deterministically by FactKey)
@@ -507,6 +517,13 @@ impl SenseMesh {
                 }
                 None => w.bool(false),
             }
+            match &line.key_name {
+                Some(kn) => {
+                    w.bool(true);
+                    w.str_val(kn);
+                }
+                None => w.bool(false),
+            }
             let sharers = line.sharers();
             w.u32(sharers.len() as u32);
             for &s in sharers {
@@ -539,8 +556,9 @@ impl SenseMesh {
         if data[0..4] != SNAPSHOT_MAGIC {
             return Err(SnapshotError::InvalidMagic);
         }
-        if data[4] != SNAPSHOT_VERSION {
-            return Err(SnapshotError::UnsupportedVersion(data[4]));
+        let version = data[4];
+        if version != 3 && version != SNAPSHOT_VERSION {
+            return Err(SnapshotError::UnsupportedVersion(version));
         }
         let body_len = data.len() - 4;
         let expected = u32::from_le_bytes([
@@ -564,7 +582,7 @@ impl SenseMesh {
         };
         let enable_mesi = r.bool()?;
         let enable_trust = r.bool()?;
-        let trust_cfg = read_trust_cfg(&mut r)?;
+        let trust_cfg = read_trust_cfg(&mut r, version)?;
         let enable_2hop = r.bool()?;
         let eager_local_engine = r.bool()?;
         let local_engine_budget_bytes = r.u32()? as usize;
@@ -661,11 +679,17 @@ impl SenseMesh {
                 let mut bit_key = [0u8; BIT_KEY_BYTES];
                 bit_key.copy_from_slice(bk_slice);
                 let payload: Arc<str> = r.str_val()?.into();
+                let key_name: Option<Arc<str>> = if version >= 4 && r.bool()? {
+                    Some(r.str_val()?.into())
+                } else {
+                    None
+                };
                 private_entries.push(PrivateEntry {
                     fact_key: fk,
                     epoch,
                     bit_key,
                     payload,
+                    key_name,
                 });
             }
 
@@ -716,7 +740,7 @@ impl SenseMesh {
             let next_private_epoch = r.u64()?;
 
             // Restore learned 152-trit 1.58-bit STE TrustController
-            let tc = read_trust_cfg(&mut r)?;
+            let tc = read_trust_cfg(&mut r, version)?;
             let wk_t = r.i8_array::<TRUST_KEY_DIM>()?;
             let w1_t = r.i8_array::<{ TRUST_HIDDEN_DIM * TRUST_KEY_DIM }>()?;
             let w2_t = r.i8_array::<TRUST_HIDDEN_DIM>()?;
@@ -806,6 +830,11 @@ impl SenseMesh {
                 (None, None)
             };
             let file_dirty_new_hash = if r.bool()? { Some(r.u64()?) } else { None };
+            let key_name: Option<Arc<str>> = if version >= 4 && r.bool()? {
+                Some(r.str_val()?.into())
+            } else {
+                None
+            };
             let n_sharers = r.checked_count(MAX_SNAP_AGENTS, 4, "sharers")?;
             let mut sharers = Vec::with_capacity(n_sharers);
             for _ in 0..n_sharers {
@@ -822,6 +851,7 @@ impl SenseMesh {
                     file_path,
                     file_hash,
                     file_dirty_new_hash,
+                    key_name,
                     sharers,
                 ),
             );

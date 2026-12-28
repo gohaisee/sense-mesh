@@ -29,6 +29,9 @@ pub struct TrustConfig {
     pub accept_thresh: f32,
     /// Hard origin quarantine floor: origins below this Bayesian score are muted at the gate.
     pub quarantine_peer_thresh: f32,
+    /// Minimum number of confirmed negative verifications/penalties required before a peer
+    /// can enter hard quarantine (default `2`, so a single mistake never bans an author).
+    pub min_bad_for_quarantine: u32,
     /// Learning rate for online STE shadow weight updates.
     pub lr: f32,
     /// Soft pull toward neutral anchor weights to prevent catastrophic collapse.
@@ -45,6 +48,7 @@ impl Default for TrustConfig {
             enabled: true,
             accept_thresh: 0.48,
             quarantine_peer_thresh: 0.42,
+            min_bad_for_quarantine: 2,
             lr: 0.38,
             anchor_decay: 0.002,
             grad_clip: 1.5,
@@ -327,11 +331,25 @@ impl TrustController {
         rec.bad_count = rec.bad_count.saturating_sub(1);
     }
 
-    /// Number of peers currently below the hard quarantine threshold.
+    /// Return `true` only when `peer` has accumulated at least `min_bad_for_quarantine`
+    /// negative marks AND its smoothed Beta score has fallen below `quarantine_peer_thresh`.
+    #[inline]
+    pub fn is_peer_quarantined(&self, peer: AgentId) -> bool {
+        self.peers.iter().any(|r| {
+            r.peer == peer
+                && u32::from(r.bad_count) >= self.cfg.min_bad_for_quarantine
+                && r.score() < self.cfg.quarantine_peer_thresh
+        })
+    }
+
+    /// Number of peers currently in hard quarantine.
     pub fn quarantined_peer_count(&self) -> usize {
         self.peers
             .iter()
-            .filter(|r| r.score() < self.cfg.quarantine_peer_thresh)
+            .filter(|r| {
+                u32::from(r.bad_count) >= self.cfg.min_bad_for_quarantine
+                    && r.score() < self.cfg.quarantine_peer_thresh
+            })
             .count()
     }
 
@@ -345,7 +363,8 @@ impl TrustController {
             let mut evict_idx = 0usize;
             let mut best_key = (true, u32::MAX);
             for (idx, r) in self.peers.iter().enumerate() {
-                let is_quarantined = r.score() < self.cfg.quarantine_peer_thresh;
+                let is_quarantined = u32::from(r.bad_count) >= self.cfg.min_bad_for_quarantine
+                    && r.score() < self.cfg.quarantine_peer_thresh;
                 let key = (is_quarantined, r.last_tick);
                 if key < best_key {
                     best_key = key;
@@ -453,8 +472,10 @@ impl TrustController {
             .find(|r| r.peer == sender)
             .map_or((2.0 / 3.0, 0u16), |r| (r.score(), r.bad_count));
 
-        // Fast-path quarantine for confirmed Byzantine origins (zero compute overhead).
-        if origin_trust < self.cfg.quarantine_peer_thresh {
+        // Fast-path quarantine for confirmed repeat Byzantine origins (`bad >= min_bad_for_quarantine`).
+        if u32::from(origin_bad) >= self.cfg.min_bad_for_quarantine
+            && origin_trust < self.cfg.quarantine_peer_thresh
+        {
             self.total_evicted = self.total_evicted.saturating_add(1);
             return TrustVerdict {
                 accept: false,
@@ -476,11 +497,14 @@ impl TrustController {
             local_conflict,
         );
         let prob = self.predict(&kf, &mf);
-        // Protect clean, unrelated authors (`origin_bad == 0 && sender_bad == 0 && !local_conflict`)
-        // from false gate eviction after 1-2 isolated refutations: only hard-evict an unseen clean
-        // author when the key-cluster head has accumulated strong multi-sample negative evidence
-        // (`key_neg_updates >= 4` and `prob < 0.25`). Otherwise admit and rank down on query.
-        let accept = if origin_bad == 0 && sender_bad == 0 && !local_conflict {
+        // Protect unquarantined authors (`bad < min_bad_for_quarantine && !local_conflict`)
+        // from false gate eviction after a single isolated refutation: only hard-evict when
+        // the key-cluster head has strong multi-sample negative evidence (`key_neg_updates >= 4`
+        // and `prob < 0.25`). Otherwise admit and rank down softly on query.
+        let accept = if u32::from(origin_bad) < self.cfg.min_bad_for_quarantine
+            && u32::from(sender_bad) < self.cfg.min_bad_for_quarantine
+            && !local_conflict
+        {
             !(self.key_neg_updates >= 4 && prob < 0.25)
         } else {
             prob >= self.cfg.accept_thresh
@@ -506,12 +530,16 @@ impl TrustController {
             return 1.0;
         }
         let origin = env.origin();
-        let (origin_trust, origin_bad_ratio) = self
+        let (origin_trust, origin_bad_ratio, origin_bad) = self
             .peers
             .iter()
             .find(|r| r.peer == origin)
-            .map_or((2.0 / 3.0, 0.0), |r| (r.score(), r.bad_ratio()));
-        if origin_trust < self.cfg.quarantine_peer_thresh {
+            .map_or((2.0 / 3.0, 0.0, 0u16), |r| {
+                (r.score(), r.bad_ratio(), r.bad_count)
+            });
+        if u32::from(origin_bad) >= self.cfg.min_bad_for_quarantine
+            && origin_trust < self.cfg.quarantine_peer_thresh
+        {
             return 0.0;
         }
         if self.total_ste_updates == 0 {

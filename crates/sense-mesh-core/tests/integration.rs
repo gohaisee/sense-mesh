@@ -1024,15 +1024,20 @@ fn set_runtime_modes_preserves_learned_ste_weights_and_quarantines() {
     );
     let mut rng = DeterministicRng::new(3102);
     let v_bad = rng.next_unit_vec();
+    let v_bad2 = rng.next_unit_vec();
     let k_bad = FactKey::from_name("ste:persist:bad");
+    let k_bad2 = FactKey::from_name("ste:persist:bad2");
 
     mesh.inject_byzantine_claim(AgentId(15), k_bad, Scope::Public, &v_bad, "poison", 1)
         .unwrap();
-    for _ in 0..5 {
+    mesh.inject_byzantine_claim(AgentId(15), k_bad2, Scope::Public, &v_bad2, "poison 2", 1)
+        .unwrap();
+    for _ in 0..6 {
         mesh.tick_gossip();
     }
     for h in 0..15u32 {
         let _ = mesh.report_verification(AgentId(h), k_bad, 1, false);
+        let _ = mesh.report_verification(AgentId(h), k_bad2, 1, false);
     }
 
     let before = mesh.stats();

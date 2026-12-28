@@ -511,3 +511,118 @@ fn query_agent_text_registers_sharer_for_directory_push_invalidations() {
         st.total_mesi_invalidations
     );
 }
+
+#[test]
+fn single_refutation_hides_only_refuted_fact_and_reports_filtered_by_trust() {
+    let mut m = SenseMesh::new(MeshConfig {
+        coherence_mode: CoherenceMode::DirectoryPush,
+        enable_mesi: true,
+        enable_trust: true,
+        seed: 88,
+        ..MeshConfig::default()
+    });
+    let a = m.add_agent(GroupId(0)).unwrap();
+    let b = m.add_agent(GroupId(0)).unwrap();
+    m.connect_peers(a, b).unwrap();
+
+    let mut keys = Vec::new();
+    for i in 0..20usize {
+        let kn = format!("service:rule:{i:02}");
+        let fk = k(&kn);
+        let text = format!("Production invariant token_rule_{i:02} for billing service");
+        let w = m
+            .write_named_with_lease(a, fk, Some(&kn), P, &hash_text_64(&text), text, None)
+            .unwrap();
+        keys.push((fk, w.epoch));
+    }
+
+    // B finds all 20 facts before any refutation
+    let before = m
+        .query_agent_text_with_stats(b, "Production invariant billing service", 30)
+        .unwrap();
+    assert_eq!(before.hits.len(), 20);
+    assert_eq!(before.filtered_by_trust, 0);
+
+    // B refutes ONLY fact 0 (1 negative verification < min_bad_for_quarantine=2)
+    let (f0, ep0) = keys[0];
+    let _ = m.report_verification(b, f0, ep0, false).unwrap();
+
+    // B must still find the other 19 honest facts, f0 must be hidden, and filtered_by_trust >= 1
+    let after = m
+        .query_agent_text_with_stats(b, "Production invariant billing service", 30)
+        .unwrap();
+    assert_eq!(after.hits.len(), 19, "expected 19/20 honest facts visible");
+    assert!(
+        after.hits.iter().all(|h| h.fact_key != f0),
+        "refuted f0 must be hidden"
+    );
+    assert!(
+        after.filtered_by_trust >= 1,
+        "filtered_by_trust must report excluded refuted fact"
+    );
+
+    // New fact authored by A after 1 mistake is STILL accepted and visible to B
+    let f_new = k("service:rule:20");
+    let new_txt = "Production invariant token_rule_20 newly added billing rule";
+    m.write_named_with_lease(
+        a,
+        f_new,
+        Some("service:rule:20"),
+        P,
+        &hash_text_64(new_txt),
+        new_txt,
+        None,
+    )
+    .unwrap();
+    m.tick_gossip();
+    let new_res = m
+        .query_agent_text_with_stats(b, "token_rule_20", 5)
+        .unwrap();
+    assert!(
+        new_res.hits.iter().any(|h| h.fact_key == f_new),
+        "new fact from author with 1 refutation must stay visible"
+    );
+}
+
+#[test]
+fn query_agent_text_matches_fact_key_name_at_rank_one() {
+    let mut m = SenseMesh::new(MeshConfig {
+        coherence_mode: CoherenceMode::DirectoryPush,
+        seed: 99,
+        ..MeshConfig::default()
+    });
+    let a = m.add_agent(GroupId(0)).unwrap();
+    let b = m.add_agent(GroupId(0)).unwrap();
+
+    let fk_pay = k("api:pay");
+    let fk_other = k("api:auth");
+    m.write_named_with_lease(
+        a,
+        fk_pay,
+        Some("api:pay"),
+        P,
+        &hash_text_64("api:pay refund limit is 100"),
+        "refund limit is 100",
+        None,
+    )
+    .unwrap();
+    m.write_named_with_lease(
+        a,
+        fk_other,
+        Some("api:auth"),
+        P,
+        &hash_text_64("api:auth token ttl is 3600"),
+        "token ttl is 3600",
+        None,
+    )
+    .unwrap();
+
+    let hits = m.query_agent_text(b, "api:pay", 5).unwrap();
+    assert!(!hits.is_empty(), "expected key-name match for api:pay");
+    assert_eq!(hits[0].fact_key, fk_pay, "api:pay must rank #1");
+    assert_eq!(
+        hits[0].payload.as_ref(),
+        "refund limit is 100",
+        "returned payload must stay pure without key prefix"
+    );
+}

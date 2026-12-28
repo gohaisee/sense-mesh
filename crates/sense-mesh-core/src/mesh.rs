@@ -187,6 +187,13 @@ pub struct StaleReadNotice {
     pub reason: StaleReason,
 }
 
+/// Query result bundling ranked hits together with trust-filter diagnostics.
+#[derive(Debug, Clone)]
+pub struct MeshQueryResult {
+    pub hits: Vec<MeshQueryHit>,
+    pub filtered_by_trust: usize,
+}
+
 /// Outcome of running [`SenseMesh::gc_stale_epochs`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GcReport {
@@ -262,6 +269,7 @@ pub(crate) struct PrivateEntry {
     pub(crate) epoch: u64,
     pub(crate) bit_key: [u8; BIT_KEY_BYTES],
     pub(crate) payload: Arc<str>,
+    pub(crate) key_name: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone)]
@@ -943,6 +951,22 @@ impl SenseMesh {
         payload: impl Into<Arc<str>>,
         lease_ticks: Option<u64>,
     ) -> Result<WriteResult, MeshError> {
+        self.write_named_with_lease(author, fact_key, None, scope, key_vec, payload, lease_ticks)
+    }
+
+    /// Write a scoped fact with optional human-readable `key_name` indexed for BM25 lexical lookup
+    /// (without modifying the returned `payload` text) and optional lease duration in ticks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_named_with_lease(
+        &mut self,
+        author: AgentId,
+        fact_key: FactKey,
+        key_name: Option<&str>,
+        scope: Scope,
+        key_vec: &[f32],
+        payload: impl Into<Arc<str>>,
+        lease_ticks: Option<u64>,
+    ) -> Result<WriteResult, MeshError> {
         let ai = author.0 as usize;
         if ai >= self.agents.len() {
             return Err(MeshError::UnknownAgent(author));
@@ -954,6 +978,10 @@ impl SenseMesh {
         }
 
         let payload_arc: Arc<str> = payload.into();
+        let key_name_arc: Option<Arc<str>> = key_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Arc::from);
         let clean_vec = sanitize_key_vec(key_vec);
         let bit_key = encode_bit_key(&clean_vec);
 
@@ -990,6 +1018,9 @@ impl SenseMesh {
                 entry.epoch = epoch;
                 entry.bit_key = bit_key;
                 entry.payload = payload_arc;
+                if key_name_arc.is_some() {
+                    entry.key_name = key_name_arc;
+                }
                 if let Some(ref mut eng) = node.local_engine {
                     let old_fid = format!("priv:{:016x}:{old_epoch}", fact_key.0);
                     let _ = eng.delete(&old_fid);
@@ -1008,6 +1039,7 @@ impl SenseMesh {
                     epoch,
                     bit_key,
                     payload: payload_arc,
+                    key_name: key_name_arc,
                 });
             }
             return Ok(WriteResult {
@@ -1034,6 +1066,14 @@ impl SenseMesh {
                 requester: author,
             });
         };
+        let effective_key_name: Option<Arc<str>> = if let Some(line) = self.directory.get_mut(fact_key) {
+            if let Some(kn) = key_name_arc {
+                line.key_name = Some(kn);
+            }
+            line.key_name.clone()
+        } else {
+            key_name_arc
+        };
         let is_supersede = prev_info.is_some_and(|(_, _, _, retracted)| !retracted);
         let outbox_cap = self.retraction_outbox_cap();
         let burst_cap = self.tombstone_burst_cap();
@@ -1059,8 +1099,14 @@ impl SenseMesh {
             self.graph
                 .upsert(fact_key, epoch, author, scope, &payload_arc);
         }
-        self.lexical
-            .upsert(fact_key, epoch, author, scope, &payload_arc);
+        if let Some(ref kn) = effective_key_name {
+            let indexed = format!("{kn} {payload_arc}");
+            self.lexical
+                .upsert(fact_key, epoch, author, scope, &indexed);
+        } else {
+            self.lexical
+                .upsert(fact_key, epoch, author, scope, &payload_arc);
+        }
         self.agents[ai].record_owned_key(fact_key);
 
         let shared_env = GossipEnvelope::new_fact(
@@ -2472,12 +2518,25 @@ impl SenseMesh {
         query_vec: &[f32],
         top_k: usize,
     ) -> Result<Vec<MeshQueryHit>, MeshError> {
+        Ok(self.query_agent_with_stats(agent, query_vec, top_k)?.hits)
+    }
+
+    /// Query `agent`'s memory and return both ranked hits and `filtered_by_trust` count.
+    pub fn query_agent_with_stats(
+        &mut self,
+        agent: AgentId,
+        query_vec: &[f32],
+        top_k: usize,
+    ) -> Result<MeshQueryResult, MeshError> {
         let ai = agent.0 as usize;
         if ai >= self.agents.len() {
             return Err(MeshError::UnknownAgent(agent));
         }
         if top_k == 0 {
-            return Ok(Vec::new());
+            return Ok(MeshQueryResult {
+                hits: Vec::new(),
+                filtered_by_trust: 0,
+            });
         }
 
         let qr = prepare_query_64(query_vec);
@@ -2486,6 +2545,7 @@ impl SenseMesh {
 
         let mut hits: Vec<MeshQueryHit> = Vec::with_capacity(top_k * 2);
         let mut graph_anchors: Vec<(u32, f32)> = Vec::with_capacity(4);
+        let mut filtered_by_trust = 0usize;
 
         // 1. Private L1 slots (strictly visible only to this agent).
         for p in &self.agents[ai].private_entries {
@@ -2527,11 +2587,25 @@ impl SenseMesh {
             }
             seen_keys.insert(fk);
             let raw_sc = slot.env.score_against(&qr);
+            if self.cfg.enable_trust
+                && origin != agent
+                && (self.agents[ai].local_refuted.is_stale(fk, slot.env.epoch)
+                    || self.agents[ai].trust.is_peer_quarantined(origin))
+            {
+                if raw_sc >= thresh {
+                    filtered_by_trust = filtered_by_trust.saturating_add(1);
+                }
+                continue;
+            }
             let trust_factor = if self.cfg.enable_trust && origin != agent {
                 self.agents[ai].trust.query_rank_factor(&slot.env)
             } else {
                 1.0
             };
+            if raw_sc >= thresh && trust_factor <= 0.0 {
+                filtered_by_trust = filtered_by_trust.saturating_add(1);
+                continue;
+            }
             let sc = raw_sc * trust_factor;
             if raw_sc >= thresh
                 && trust_factor > 0.0
@@ -2616,15 +2690,13 @@ impl SenseMesh {
                 if self.cfg.enable_mesi && self.agents[ai].tombstones.is_stale(fk, ep) {
                     continue;
                 }
-                if self.cfg.enable_trust && origin != agent {
-                    if self.agents[ai].trust.peer_score(origin)
-                        < self.cfg.trust.quarantine_peer_thresh
-                    {
-                        continue;
-                    }
-                    if self.agents[ai].local_refuted.is_stale(fk, ep) {
-                        continue;
-                    }
+                if self.cfg.enable_trust
+                    && origin != agent
+                    && (self.agents[ai].trust.is_peer_quarantined(origin)
+                        || self.agents[ai].local_refuted.is_stale(fk, ep))
+                {
+                    filtered_by_trust = filtered_by_trust.saturating_add(1);
+                    continue;
                 }
                 if hits.iter().any(|h| h.fact_key == fk) {
                     continue;
@@ -2670,7 +2742,10 @@ impl SenseMesh {
         for h in &hits {
             self.agents[ai].record_read_receipt(h.fact_key, h.epoch);
         }
-        Ok(hits)
+        Ok(MeshQueryResult {
+            hits,
+            filtered_by_trust,
+        })
     }
 
     /// Hybrid multilingual RU+EN text search combining `sense_core::lexical::LexicalIndex` (BM25)
@@ -2682,12 +2757,27 @@ impl SenseMesh {
         query_text: &str,
         top_k: usize,
     ) -> Result<Vec<MeshQueryHit>, MeshError> {
+        Ok(self
+            .query_agent_text_with_stats(reader, query_text, top_k)?
+            .hits)
+    }
+
+    /// Hybrid RU+EN BM25 + 1.58-bit SIMD text search returning both hits and `filtered_by_trust`.
+    pub fn query_agent_text_with_stats(
+        &mut self,
+        reader: AgentId,
+        query_text: &str,
+        top_k: usize,
+    ) -> Result<MeshQueryResult, MeshError> {
         let ai = reader.0 as usize;
         if ai >= self.agents.len() {
             return Err(MeshError::UnknownAgent(reader));
         }
         if top_k == 0 || query_text.trim().is_empty() {
-            return Ok(Vec::new());
+            return Ok(MeshQueryResult {
+                hits: Vec::new(),
+                filtered_by_trust: 0,
+            });
         }
 
         let reader_identity = self.agents[ai].identity.clone();
@@ -2695,7 +2785,10 @@ impl SenseMesh {
 
         // 1. Run 1.58-bit SIMD query using Unicode SimHash embedding
         let qvec = hash_text_64(query_text);
-        let simd_hits = self.query_agent(reader, &qvec, expand_k)?;
+        let simd_res = self.query_agent_with_stats(reader, &qvec, expand_k)?;
+        let simd_hits = simd_res.hits;
+        let simd_filtered = simd_res.filtered_by_trust;
+        let mut filtered_keys: HashSet<FactKey> = HashSet::new();
 
         // 2. Run BM25 lexical search across shared index with strict fail-closed ACL + trust + liveness
         let bm25_raw = self.lexical.search(query_text, expand_k);
@@ -2718,13 +2811,16 @@ impl SenseMesh {
             if self.cfg.enable_mesi && self.agents[ai].tombstones.is_stale(fk, ep) {
                 continue;
             }
+            let mut soft_mult = 1.0f32;
             if self.cfg.enable_trust && origin != reader {
-                if self.agents[ai].trust.peer_score(origin) < self.cfg.trust.quarantine_peer_thresh
+                if self.agents[ai].trust.is_peer_quarantined(origin)
+                    || self.agents[ai].local_refuted.is_stale(fk, ep)
                 {
+                    filtered_keys.insert(fk);
                     continue;
                 }
-                if self.agents[ai].local_refuted.is_stale(fk, ep) {
-                    continue;
+                if self.agents[ai].trust.peer_bad_count(origin) > 0 {
+                    soft_mult = 0.75;
                 }
             }
             if let Some(payload) =
@@ -2741,14 +2837,14 @@ impl SenseMesh {
                     } else {
                         MesiState::Shared
                     },
-                    score: bm25_score,
+                    score: bm25_score * soft_mult,
                     payload,
                     via_2hop: false,
                 });
             }
         }
 
-        // Also score reader's own Private entries lexically so private notes match RU+EN keywords
+        // Also score reader's own Private entries lexically (both payload and optional key_name)
         let q_words: Vec<String> = query_text
             .split(|c: char| !c.is_alphanumeric())
             .filter(|w| w.chars().count() >= 2)
@@ -2757,9 +2853,12 @@ impl SenseMesh {
         if !q_words.is_empty() {
             for p in &self.agents[ai].private_entries {
                 let p_lc = p.payload.to_lowercase();
+                let kn_lc = p.key_name.as_deref().map(str::to_lowercase);
                 let mut matched = 0usize;
                 for w in &q_words {
-                    if p_lc.contains(w.as_str()) {
+                    if p_lc.contains(w.as_str())
+                        || kn_lc.as_deref().is_some_and(|k| k.contains(w.as_str()))
+                    {
                         matched += 1;
                     }
                 }
@@ -2886,7 +2985,10 @@ impl SenseMesh {
                 }
             }
         }
-        Ok(out)
+        Ok(MeshQueryResult {
+            hits: out,
+            filtered_by_trust: filtered_keys.len().max(simd_filtered),
+        })
     }
 
     /// Return the current owner of a live (non-retracted) directory fact, if any.
@@ -3160,7 +3262,15 @@ impl SenseMesh {
                 if cfg.enable_2hop {
                     graph.upsert(FactKey(fk_u64), ep, origin, fact.scope, &fact.payload);
                 }
-                lexical.upsert(FactKey(fk_u64), ep, origin, fact.scope, &fact.payload);
+                if let Some(kn) = directory
+                    .get(FactKey(fk_u64))
+                    .and_then(|l| l.key_name.as_deref())
+                {
+                    let indexed = format!("{kn} {}", fact.payload);
+                    lexical.upsert(FactKey(fk_u64), ep, origin, fact.scope, &indexed);
+                } else {
+                    lexical.upsert(FactKey(fk_u64), ep, origin, fact.scope, &fact.payload);
+                }
             }
         }
         Self {

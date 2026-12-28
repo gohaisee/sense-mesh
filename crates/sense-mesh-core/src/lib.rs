@@ -28,8 +28,8 @@ pub use gossip::{
     score_bit_key_pair,
 };
 pub use mesh::{
-    GcReport, MeshConfig, MeshError, MeshQueryHit, MeshStats, RetractResult, SenseMesh,
-    StaleReadNotice, StaleReason, TickReport, WriteResult,
+    GcReport, MeshConfig, MeshError, MeshQueryHit, MeshQueryResult, MeshStats, RetractResult,
+    SenseMesh, StaleReadNotice, StaleReason, TickReport, WriteResult,
 };
 pub use scope::{AgentId, AgentIdentity, GroupId, Scope, ScopeAudit, ScopePolicy};
 pub use snapshot::{SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotError};

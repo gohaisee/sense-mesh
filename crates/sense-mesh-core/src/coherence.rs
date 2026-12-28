@@ -64,6 +64,7 @@ pub struct DirectoryLine {
     pub file_path: Option<Arc<str>>,
     pub file_hash: Option<u64>,
     pub file_dirty_new_hash: Option<u64>,
+    pub key_name: Option<Arc<str>>,
     sharers: Vec<AgentId>,
 }
 
@@ -78,6 +79,7 @@ impl DirectoryLine {
         file_path: Option<Arc<str>>,
         file_hash: Option<u64>,
         file_dirty_new_hash: Option<u64>,
+        key_name: Option<Arc<str>>,
         mut sharers: Vec<AgentId>,
     ) -> Self {
         sharers.sort_unstable();
@@ -91,6 +93,7 @@ impl DirectoryLine {
             file_path,
             file_hash,
             file_dirty_new_hash,
+            key_name,
             sharers,
         }
     }
@@ -250,6 +253,7 @@ impl FactDirectory {
                 file_path: None,
                 file_hash: None,
                 file_dirty_new_hash: None,
+                key_name: None,
                 sharers: vec![author],
             };
             self.lines.insert(key.0, line);
