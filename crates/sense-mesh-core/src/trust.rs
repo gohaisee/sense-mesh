@@ -202,6 +202,7 @@ pub struct TrustController {
     w2_lat: [f32; TRUST_HIDDEN_DIM],
     // Lazy bounded per-peer reputation table (empty until causal feedback occurs -> 0 B idle)
     peers: Vec<PeerTrustRecord>,
+    pub key_neg_updates: u32,
     pub total_ste_updates: u64,
     pub total_evicted: u64,
     pub total_accepted: u64,
@@ -251,6 +252,7 @@ impl TrustController {
             w1_lat,
             w2_lat,
             peers: Vec::new(),
+            key_neg_updates: 0,
             total_ste_updates: 0,
             total_evicted: 0,
             total_accepted: 0,
@@ -438,12 +440,18 @@ impl TrustController {
         }
 
         let origin = env.origin();
-        let (origin_trust, origin_bad_ratio) = self
+        let (origin_trust, origin_bad_ratio, origin_bad) = self
             .peers
             .iter()
             .find(|r| r.peer == origin)
-            .map_or((2.0 / 3.0, 0.0), |r| (r.score(), r.bad_ratio()));
-        let sender_trust = self.peer_score(sender);
+            .map_or((2.0 / 3.0, 0.0, 0u16), |r| {
+                (r.score(), r.bad_ratio(), r.bad_count)
+            });
+        let (sender_trust, sender_bad) = self
+            .peers
+            .iter()
+            .find(|r| r.peer == sender)
+            .map_or((2.0 / 3.0, 0u16), |r| (r.score(), r.bad_count));
 
         // Fast-path quarantine for confirmed Byzantine origins (zero compute overhead).
         if origin_trust < self.cfg.quarantine_peer_thresh {
@@ -468,7 +476,15 @@ impl TrustController {
             local_conflict,
         );
         let prob = self.predict(&kf, &mf);
-        let accept = prob >= self.cfg.accept_thresh;
+        // Protect clean, unrelated authors (`origin_bad == 0 && sender_bad == 0 && !local_conflict`)
+        // from false gate eviction after 1-2 isolated refutations: only hard-evict an unseen clean
+        // author when the key-cluster head has accumulated strong multi-sample negative evidence
+        // (`key_neg_updates >= 4` and `prob < 0.25`). Otherwise admit and rank down on query.
+        let accept = if origin_bad == 0 && sender_bad == 0 && !local_conflict {
+            !(self.key_neg_updates >= 4 && prob < 0.25)
+        } else {
+            prob >= self.cfg.accept_thresh
+        };
 
         if accept {
             self.total_accepted = self.total_accepted.saturating_add(1);
@@ -482,6 +498,38 @@ impl TrustController {
             origin_trust,
             sender_trust,
         }
+    }
+
+    /// Query-time trust ranking multiplier in `[0.25, 1.0]` for an already admitted slot.
+    pub fn query_rank_factor(&self, env: &GossipEnvelope) -> f32 {
+        if !self.cfg.enabled {
+            return 1.0;
+        }
+        let origin = env.origin();
+        let (origin_trust, origin_bad_ratio) = self
+            .peers
+            .iter()
+            .find(|r| r.peer == origin)
+            .map_or((2.0 / 3.0, 0.0), |r| (r.score(), r.bad_ratio()));
+        if origin_trust < self.cfg.quarantine_peer_thresh {
+            return 0.0;
+        }
+        if self.total_ste_updates == 0 {
+            return 1.0;
+        }
+        let scope = env.scope().unwrap_or(Scope::Public);
+        let (kf, mf) = extract_trust_features(
+            &env.bit_key,
+            env.hop_count,
+            scope,
+            origin_trust,
+            origin_trust,
+            origin_bad_ratio,
+            u8::from(env.is_corroborated()),
+            false,
+        );
+        let p = self.predict(&kf, &mf);
+        (0.25 + 0.75 * p).clamp(0.25, 1.0)
     }
 
     /// Strictly causal feedback update after a fact is verified (`is_valid == true`) or
@@ -537,6 +585,9 @@ impl TrustController {
         // Asymmetric STE update: only train the key-cluster inhibitor when we have seen at least
         // one negative refutation (prevents positive-only streams from polarizing orthogonal topics!).
         if !is_valid || self.total_ste_updates > 0 {
+            if !is_valid {
+                self.key_neg_updates = self.key_neg_updates.saturating_add(1);
+            }
             let eff_w = if is_valid {
                 (weight * 0.20).clamp(0.05, 0.5)
             } else {
@@ -686,6 +737,7 @@ impl TrustController {
         w1_lat: [f32; TRUST_HIDDEN_DIM * TRUST_KEY_DIM],
         w2_lat: [f32; TRUST_HIDDEN_DIM],
         peers: Vec<PeerTrustRecord>,
+        key_neg_updates: u32,
         total_ste_updates: u64,
         total_evicted: u64,
         total_accepted: u64,
@@ -724,6 +776,7 @@ impl TrustController {
             w1_lat,
             w2_lat,
             peers,
+            key_neg_updates,
             total_ste_updates,
             total_evicted,
             total_accepted,

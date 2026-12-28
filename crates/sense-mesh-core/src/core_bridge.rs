@@ -11,15 +11,15 @@ pub use sense_core::{
     codec::{Codec, QueryRepr, encode_ptr_key},
     engine::{SenseConfig, SenseCoreEngine, SourceType},
     graph::MicroGraph,
-    lexical::{SupersedeRelation, check_zero_llm_supersede},
+    lexical::{LexicalIndex, SupersedeRelation, check_zero_llm_supersede},
     simd,
     wal::{fnv1a_32, fnv1a_64},
 };
 
 #[cfg(target_arch = "wasm32")]
 pub use wasm_shims::{
-    Codec, MicroGraph, QueryRepr, SenseConfig, SenseCoreEngine, SourceType, SupersedeRelation,
-    check_zero_llm_supersede, encode_ptr_key, fnv1a_32, fnv1a_64, simd,
+    Codec, LexicalIndex, MicroGraph, QueryRepr, SenseConfig, SenseCoreEngine, SourceType,
+    SupersedeRelation, check_zero_llm_supersede, encode_ptr_key, fnv1a_32, fnv1a_64, simd,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -116,6 +116,23 @@ mod wasm_shims {
             _top_out: usize,
             out: &mut Vec<(u32, f32)>,
         ) {
+            out.clear();
+        }
+        pub fn approx_bytes(&self) -> usize {
+            0
+        }
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct LexicalIndex;
+
+    impl LexicalIndex {
+        pub fn new() -> Self {
+            Self
+        }
+        pub fn upsert(&mut self, _doc_id: u32, _text: &str) {}
+        pub fn remove(&mut self, _doc_id: u32) {}
+        pub fn search_bm25(&mut self, _query: &str, _top_k: usize, out: &mut Vec<(u32, f32, f32)>) {
             out.clear();
         }
         pub fn approx_bytes(&self) -> usize {

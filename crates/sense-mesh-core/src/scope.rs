@@ -137,6 +137,18 @@ impl AgentIdentity {
         self
     }
 
+    /// Attach an additional group membership in-place.
+    pub fn add_group(&mut self, group: GroupId) {
+        if group.0 > GroupId::MAX_VALID || self.is_member(group) {
+            return;
+        }
+        let mut list: Vec<GroupId> = self.extra_groups().to_vec();
+        list.push(group);
+        list.sort_unstable();
+        list.dedup();
+        self.extra_groups = Some(list.into_boxed_slice());
+    }
+
     /// Return any secondary group memberships.
     #[inline]
     pub fn extra_groups(&self) -> &[GroupId] {

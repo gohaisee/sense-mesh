@@ -33,10 +33,13 @@ fn mesi_directory_push_retract_and_supersede_zero_stale() {
     let k_ret = FactKey::from_name("rumor:retractable");
     let k_sup = FactKey::from_name("contract:billing:v1");
 
-    mesh.write(AgentId(0), k_ret, Scope::Public, &v1, "old rumor")
+    let w_ret = mesh
+        .write(AgentId(0), k_ret, Scope::Public, &v1, "old rumor")
         .unwrap();
-    mesh.write(AgentId(1), k_sup, Scope::Public, &v2, "billing v1")
+    let w_sup = mesh
+        .write(AgentId(1), k_sup, Scope::Public, &v2, "billing v1")
         .unwrap();
+    assert!(w_sup.epoch > w_ret.epoch);
 
     for _ in 0..10 {
         mesh.tick_gossip();
@@ -54,16 +57,16 @@ fn mesi_directory_push_retract_and_supersede_zero_stale() {
     let s = mesh
         .supersede(AgentId(1), k_sup, &v2, "billing v2 updated")
         .unwrap();
-    assert_eq!(s.epoch, 2);
+    assert!(s.epoch > w_sup.epoch);
 
-    // Immediately after DirectoryPush: 0 agents may return k_ret or stale epoch 1 of k_sup.
+    // Immediately after DirectoryPush: 0 agents may return k_ret or stale epoch of k_sup.
     for i in 0..120u32 {
         assert!(mesh.agent_has_live_fact(AgentId(i), k_ret).is_none());
         let hits = mesh.query_agent(AgentId(i), &v1, 5).unwrap();
         assert!(hits.iter().all(|h| h.fact_key != k_ret));
 
         if let Some((ep, _)) = mesh.agent_has_live_fact(AgentId(i), k_sup) {
-            assert_eq!(ep, 2, "agent {i} kept stale epoch {ep}");
+            assert_eq!(ep, s.epoch, "agent {i} kept stale epoch {ep}");
         }
     }
 
@@ -744,9 +747,10 @@ fn slander_false_accusation_attack_never_quarantines_honest_authors() {
         let author = AgentId((t * 7 % n_healthy) as u32);
         let fk = FactKey::from_name(&format!("slander:honest:{t}"));
         let v = rng.next_unit_vec();
-        mesh.write(author, fk, Scope::Public, &v, format!("honest truth {t}"))
+        let w = mesh
+            .write(author, fk, Scope::Public, &v, format!("honest truth {t}"))
             .unwrap();
-        honest_facts.push((author, fk, v));
+        honest_facts.push((author, fk, w.epoch, v));
     }
 
     // Spread honest truth first for 3 ticks and run some causal positive verifications
@@ -768,12 +772,12 @@ fn slander_false_accusation_attack_never_quarantines_honest_authors() {
                 .unwrap();
 
             // Slander an honest author's real fact!
-            let &(honest_author, honest_fk, ref hv) =
+            let &(honest_author, honest_fk, honest_ep, ref hv) =
                 &honest_facts[(b + tick as usize) % honest_facts.len()];
             mesh.inject_slander_retraction(
                 attacker,
                 honest_fk,
-                1,
+                honest_ep,
                 honest_author,
                 Scope::Public,
                 hv,

@@ -1,16 +1,17 @@
-//! Binary checksummed snapshot format (`SMSH v2`) for [`SenseMesh`].
+//! Binary checksummed snapshot format (`SMSH v3`) for [`SenseMesh`].
 //!
 //! Preserves full swarm state across restarts without external databases:
 //! - Configuration, RNG state, tick counters, and audit counters
-//! - Agent identities, multi-group memberships, and peer topology
+//! - Agent identities, multi-group memberships, peer topology, and `read_receipts`
 //! - Resident 40-byte `GossipEnvelope` L1 slots, private L1 entries, MESI tombstones,
 //!   local-refuted tables, and retraction outboxes
-//! - Learned 152-trit 1.58-bit STE key-cluster weights, latent shadow weights, and peer reputations
-//! - Authoritative `FactDirectory` and content-addressed `PayloadStore` (rebuilding `MicroGraph`)
+//! - Learned 152-trit 1.58-bit STE key-cluster weights, `key_neg_updates`, and peer reputations
+//! - Authoritative `FactDirectory` (with monotonic `global_epoch`, leases, and file bindings)
+//!   and `(fact_key, epoch, origin)`-keyed `PayloadStore` (rebuilding `MicroGraph` and `LexicalIndex`)
 //!
 //! Layout:
 //! - Magic: `b"SMSH"` (4 B)
-//! - Version: `2u8` (1 B)
+//! - Version: `3u8` (1 B)
 //! - Flags: `0u8` (1 B)
 //! - Little-endian body with strict OOM count limits and remaining-byte checks
 //! - Footer: FNV-1a 32-bit checksum over all preceding bytes (4 B)
@@ -29,14 +30,15 @@ use crate::trust::{
 };
 
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"SMSH";
-pub const SNAPSHOT_VERSION: u8 = 2;
+pub const SNAPSHOT_VERSION: u8 = 3;
 
 // Strict OOM guards against hostile/corrupted length prefixes
 const MAX_SNAP_AGENTS: usize = 100_000;
 const MAX_SNAP_SLOTS_PER_AGENT: usize = 4_096;
 const MAX_SNAP_EXTRA_GROUPS: usize = 64;
-const MAX_SNAP_TOMBSTONES: usize = 8_192;
-const MAX_SNAP_OUTBOX: usize = 128;
+const MAX_SNAP_TOMBSTONES: usize = 16_384;
+const MAX_SNAP_OUTBOX: usize = 8_192;
+const MAX_SNAP_RECEIPTS_PER_AGENT: usize = 65_536;
 const MAX_SNAP_NEIGHBORS: usize = 2_048;
 const MAX_SNAP_PEERS_PER_AGENT: usize = 2_048;
 const MAX_SNAP_DIR_LINES: usize = 500_000;
@@ -295,8 +297,9 @@ fn read_envelope_raw(r: &mut Reader<'_>) -> Result<GossipEnvelope, SnapshotError
 }
 
 impl SenseMesh {
-    /// Serialize the full mesh (topology, slots, tombstones, local refutations, learned
-    /// 152-trit 1.58-bit STE weights, directory, and payloads) into a checksummed `SMSH v2` buffer.
+    /// Serialize the full mesh (topology, slots, read receipts, tombstones, local refutations,
+    /// learned 152-trit 1.58-bit STE weights, directory with leases/file bindings, and payloads)
+    /// into a checksummed `SMSH v3` buffer.
     pub fn save_snapshot_bytes(&self) -> Vec<u8> {
         let mut w = Writer::with_capacity(self.agents.len() * 1024 + self.payloads_len() * 96 + 256);
 
@@ -372,6 +375,26 @@ impl SenseMesh {
                 w.str_val(&p.payload);
             }
 
+            // Read receipts (sorted deterministically by FactKey)
+            let mut receipts: Vec<(u64, u64, Option<u64>)> = a
+                .read_receipts
+                .iter()
+                .map(|(&fk, &(ep, ack_h))| (fk.0, ep, ack_h))
+                .collect();
+            receipts.sort_unstable_by_key(|x| x.0);
+            w.u32(receipts.len() as u32);
+            for (fk, ep, ack_h) in receipts {
+                w.u64(fk);
+                w.u64(ep);
+                match ack_h {
+                    Some(h) => {
+                        w.bool(true);
+                        w.u64(h);
+                    }
+                    None => w.bool(false),
+                }
+            }
+
             // Tombstones (sorted deterministically by key)
             let mut tombs: Vec<(u64, u64)> =
                 a.tombstones.iter().map(|(fk, ep)| (fk.0, ep)).collect();
@@ -441,12 +464,14 @@ impl SenseMesh {
                 w.u16(p.recent_msgs);
                 w.u32(p.last_tick);
             }
+            w.u32(a.trust.key_neg_updates);
             w.u64(a.trust.total_ste_updates);
             w.u64(a.trust.total_evicted);
             w.u64(a.trust.total_accepted);
         }
 
         // FactDirectory (sorted deterministically by FactKey)
+        w.u64(self.directory.global_epoch);
         w.u64(self.directory.total_invalidations);
         w.u64(self.directory.total_supersedes);
         w.u64(self.directory.total_retractions);
@@ -460,6 +485,28 @@ impl SenseMesh {
             w.scope(line.scope);
             w.u64(line.current_epoch);
             w.bool(line.retracted);
+            match line.lease_until_tick {
+                Some(t) => {
+                    w.bool(true);
+                    w.u64(t);
+                }
+                None => w.bool(false),
+            }
+            match (&line.file_path, line.file_hash) {
+                (Some(fp), Some(fh)) => {
+                    w.bool(true);
+                    w.str_val(fp);
+                    w.u64(fh);
+                }
+                _ => w.bool(false),
+            }
+            match line.file_dirty_new_hash {
+                Some(dh) => {
+                    w.bool(true);
+                    w.u64(dh);
+                }
+                None => w.bool(false),
+            }
             let sharers = line.sharers();
             w.u32(sharers.len() as u32);
             for &s in sharers {
@@ -467,14 +514,14 @@ impl SenseMesh {
             }
         }
 
-        // PayloadStore (sorted deterministically by (fact_key, epoch))
-        let mut payloads: Vec<((u64, u64), &StoredFact)> = self.payloads_iter().collect();
+        // PayloadStore (sorted deterministically by (fact_key, epoch, origin))
+        let mut payloads: Vec<((u64, u64, AgentId), &StoredFact)> = self.payloads_iter().collect();
         payloads.sort_unstable_by_key(|(k, _)| *k);
         w.u32(payloads.len() as u32);
-        for ((fk, ep), fact) in payloads {
+        for ((fk, ep, orig), fact) in payloads {
             w.u64(fk);
             w.u64(ep);
-            w.u32(fact.origin.0);
+            w.u32(orig.0);
             w.scope(fact.scope);
             w.bytes(&fact.bit_key);
             w.str_val(&fact.payload);
@@ -483,7 +530,7 @@ impl SenseMesh {
         w.finish()
     }
 
-    /// Restore a [`SenseMesh`] from an `SMSH v2` binary buffer after verifying magic, version,
+    /// Restore a [`SenseMesh`] from an `SMSH v3` binary buffer after verifying magic, version,
     /// FNV-1a 32-bit checksum, and strict OOM bounds.
     pub fn load_snapshot_bytes(data: &[u8]) -> Result<Self, SnapshotError> {
         if data.len() < 10 {
@@ -622,6 +669,15 @@ impl SenseMesh {
                 });
             }
 
+            let n_receipts = r.checked_count(MAX_SNAP_RECEIPTS_PER_AGENT, 17, "read_receipts")?;
+            let mut read_receipts = HashMap::with_capacity(n_receipts);
+            for _ in 0..n_receipts {
+                let fk = FactKey(r.u64()?);
+                let ep = r.u64()?;
+                let ack_h = if r.bool()? { Some(r.u64()?) } else { None };
+                read_receipts.insert(fk, (ep, ack_h));
+            }
+
             let tomb_cap = (r.u32()? as usize).clamp(8, MAX_SNAP_TOMBSTONES);
             let n_tombs = r.checked_count(MAX_SNAP_TOMBSTONES, 16, "tombstones")?;
             let mut tombstones = TombstoneTable::new(tomb_cap);
@@ -682,6 +738,7 @@ impl SenseMesh {
                     last_tick: r.u32()?,
                 });
             }
+            let key_neg_updates = r.u32()?;
             let total_ste_updates = r.u64()?;
             let total_evicted = r.u64()?;
             let total_accepted = r.u64()?;
@@ -698,6 +755,7 @@ impl SenseMesh {
                 w1_lat,
                 w2_lat,
                 peers,
+                key_neg_updates,
                 total_ste_updates,
                 total_evicted,
                 total_accepted,
@@ -710,6 +768,7 @@ impl SenseMesh {
                 identity,
                 slots,
                 private_entries,
+                read_receipts,
                 tombstones,
                 local_refuted,
                 retraction_outbox,
@@ -724,10 +783,11 @@ impl SenseMesh {
 
         // FactDirectory
         let mut directory = FactDirectory::new();
+        directory.global_epoch = r.u64()?;
         directory.total_invalidations = r.u64()?;
         directory.total_supersedes = r.u64()?;
         directory.total_retractions = r.u64()?;
-        let n_lines = r.checked_count(MAX_SNAP_DIR_LINES, 28, "directory_lines")?;
+        let n_lines = r.checked_count(MAX_SNAP_DIR_LINES, 31, "directory_lines")?;
         for _ in 0..n_lines {
             let fk = FactKey(r.u64()?);
             let owner = AgentId(r.u32()?);
@@ -737,6 +797,15 @@ impl SenseMesh {
             }
             let current_epoch = r.u64()?;
             let retracted = r.bool()?;
+            let lease_until_tick = if r.bool()? { Some(r.u64()?) } else { None };
+            let (file_path, file_hash) = if r.bool()? {
+                let fp: Arc<str> = r.str_val()?.into();
+                let fh = r.u64()?;
+                (Some(fp), Some(fh))
+            } else {
+                (None, None)
+            };
+            let file_dirty_new_hash = if r.bool()? { Some(r.u64()?) } else { None };
             let n_sharers = r.checked_count(MAX_SNAP_AGENTS, 4, "sharers")?;
             let mut sharers = Vec::with_capacity(n_sharers);
             for _ in 0..n_sharers {
@@ -744,7 +813,17 @@ impl SenseMesh {
             }
             directory.insert_restored(
                 fk,
-                DirectoryLine::from_parts(owner, scope, current_epoch, retracted, sharers),
+                DirectoryLine::from_parts(
+                    owner,
+                    scope,
+                    current_epoch,
+                    retracted,
+                    lease_until_tick,
+                    file_path,
+                    file_hash,
+                    file_dirty_new_hash,
+                    sharers,
+                ),
             );
         }
 
@@ -764,7 +843,7 @@ impl SenseMesh {
             bit_key.copy_from_slice(bk_slice);
             let payload: Arc<str> = r.str_val()?.into();
             payload_records.insert(
-                (fk, ep),
+                (fk, ep, origin),
                 StoredFact {
                     payload,
                     origin,
@@ -937,8 +1016,9 @@ mod tests {
         // Torture: malicious OOM agent count bomb with valid checksum -> LimitExceeded
         let mut empty_mesh = SenseMesh::new(MeshConfig::default());
         let empty_snap = empty_mesh.save_snapshot_bytes();
-        // In an empty mesh, agents count (0u32) is located 4 bytes before dir counters (24B+4B+4B+4B)
-        let agent_count_offset = empty_snap.len() - 4 - 4 - 4 - 24 - 4;
+        // In an empty SMSH v3 mesh, agents count (0u32) is located right before:
+        // dir.global_epoch(8) + dir_counters(24) + n_lines(4) + n_payloads(4) + csum(4)
+        let agent_count_offset = empty_snap.len() - 4 - 4 - 4 - 24 - 8 - 4;
         let mut oom_bomb = empty_snap[..empty_snap.len() - 4].to_vec();
         oom_bomb[agent_count_offset..agent_count_offset + 4]
             .copy_from_slice(&u32::MAX.to_le_bytes());

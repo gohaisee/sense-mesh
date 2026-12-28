@@ -336,10 +336,11 @@ pub fn score_bit_key_pair(a: &[u8; BIT_KEY_BYTES], b: &[u8; BIT_KEY_BYTES]) -> f
     ((same - opp) as f32) / denom
 }
 
-/// Deterministic zero-dependency text embedder into a normalized 64D vector (`[f32; KEY_DIM]`).
+/// Deterministic zero-dependency Unicode text embedder into a normalized 64D vector (`[f32; KEY_DIM]`).
 ///
-/// Uses signed word + character 3-gram SimHash projections (FNV-1a 64-bit + SplitMix64 mixing)
-/// followed by L2 normalization so natural text queries match related payloads without an LLM.
+/// Splits Unicode words (`char::is_alphanumeric()`, lowercased for Cyrillic/Latin/etc.),
+/// CamelCase sub-tokens, and character 3-grams, projecting each feature via FNV-1a + SplitMix64
+/// signed SimHash followed by L2 normalization.
 pub fn hash_text_64(text: &str) -> [f32; KEY_DIM] {
     #[inline]
     fn mix_feature(acc: &mut [f32; KEY_DIM], bytes: &[u8], weight: f32) {
@@ -356,33 +357,87 @@ pub fn hash_text_64(text: &str) -> [f32; KEY_DIM] {
         }
     }
 
-    let mut acc = [0.0f32; KEY_DIM];
-    let mut token = Vec::with_capacity(32);
-    let mut features = 0usize;
-
-    let flush_token = |tok: &mut Vec<u8>, acc: &mut [f32; KEY_DIM], features: &mut usize| {
-        if tok.len() >= 2 {
-            mix_feature(acc, tok, 2.0);
-            *features += 1;
-            if tok.len() >= 4 {
-                for w in tok.windows(3) {
-                    mix_feature(acc, w, 0.5);
-                    *features += 1;
+    fn mix_word_and_trigrams(word_lc: &str, acc: &mut [f32; KEY_DIM], features: &mut usize) {
+        let chars: Vec<char> = word_lc.chars().collect();
+        if chars.len() < 2 {
+            return;
+        }
+        mix_feature(acc, word_lc.as_bytes(), 2.0);
+        *features += 1;
+        if chars.len() >= 4 {
+            let mut trigram = String::with_capacity(12);
+            for w in chars.windows(3) {
+                trigram.clear();
+                for &ch in w {
+                    trigram.push(ch);
                 }
+                mix_feature(acc, trigram.as_bytes(), 0.5);
+                *features += 1;
             }
         }
-        tok.clear();
+    }
+
+    let mut acc = [0.0f32; KEY_DIM];
+    let mut features = 0usize;
+    let mut raw_tok = String::with_capacity(32);
+    let mut lc_buf = String::with_capacity(32);
+    let mut camel_buf = String::with_capacity(32);
+
+    let flush_raw = |raw: &mut String,
+                     lc: &mut String,
+                     camel: &mut String,
+                     acc: &mut [f32; KEY_DIM],
+                     features: &mut usize| {
+        if raw.is_empty() {
+            return;
+        }
+        lc.clear();
+        for ch in raw.chars() {
+            for lch in ch.to_lowercase() {
+                lc.push(lch);
+            }
+        }
+        mix_word_and_trigrams(lc, acc, features);
+
+        // Emit CamelCase sub-tokens (e.g. `ChargeRequest` -> `charge`, `request`).
+        let mut prev_lower = false;
+        let mut has_camel = false;
+        for ch in raw.chars() {
+            if prev_lower && ch.is_uppercase() {
+                has_camel = true;
+                break;
+            }
+            prev_lower = ch.is_lowercase();
+        }
+        if has_camel {
+            camel.clear();
+            let mut prev_is_lower = false;
+            for ch in raw.chars() {
+                if prev_is_lower && ch.is_uppercase() && !camel.is_empty() {
+                    mix_word_and_trigrams(camel, acc, features);
+                    camel.clear();
+                }
+                for lch in ch.to_lowercase() {
+                    camel.push(lch);
+                }
+                prev_is_lower = ch.is_lowercase();
+            }
+            if !camel.is_empty() {
+                mix_word_and_trigrams(camel, acc, features);
+            }
+        }
+        raw.clear();
     };
 
-    for &b in text.as_bytes() {
-        if b.is_ascii_alphanumeric() {
-            token.push(b.to_ascii_lowercase());
-        } else if !token.is_empty() {
-            flush_token(&mut token, &mut acc, &mut features);
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            raw_tok.push(ch);
+        } else if !raw_tok.is_empty() {
+            flush_raw(&mut raw_tok, &mut lc_buf, &mut camel_buf, &mut acc, &mut features);
         }
     }
-    if !token.is_empty() {
-        flush_token(&mut token, &mut acc, &mut features);
+    if !raw_tok.is_empty() {
+        flush_raw(&mut raw_tok, &mut lc_buf, &mut camel_buf, &mut acc, &mut features);
     }
 
     if features == 0 {

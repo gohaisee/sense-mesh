@@ -21,14 +21,15 @@ pub mod snapshot;
 pub mod trust;
 
 pub use coherence::{CoherenceMode, DirectoryLine, FactDirectory, MesiState, TombstoneTable};
+pub use core_bridge::{fnv1a_32, fnv1a_64};
 pub use gossip::{
     BIT_KEY_BYTES, DeterministicRng, ENVELOPE_BYTES, EnvelopeError, FactKey, GossipEnvelope,
     KEY_DIM, encode_bit_key, hash_text_64, prepare_query_64, sanitize_key_vec, score_bit_key,
     score_bit_key_pair,
 };
 pub use mesh::{
-    GcReport, MeshConfig, MeshError, MeshQueryHit, MeshStats, RetractResult, SenseMesh, TickReport,
-    WriteResult,
+    GcReport, MeshConfig, MeshError, MeshQueryHit, MeshStats, RetractResult, SenseMesh,
+    StaleReadNotice, StaleReason, TickReport, WriteResult,
 };
 pub use scope::{AgentId, AgentIdentity, GroupId, Scope, ScopeAudit, ScopePolicy};
 pub use snapshot::{SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotError};
