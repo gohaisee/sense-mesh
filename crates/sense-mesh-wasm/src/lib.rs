@@ -308,17 +308,16 @@ impl DemoWorld {
         }
 
         let st = self.mesh.stats();
-        let stale_bps = if healthy_total > 0 {
-            (u64::from(stale_agents) * 10_000 / u64::from(healthy_total)) as u32
-        } else {
-            0
-        };
-        let evict_denom = st.total_trust_evictions.saturating_add(u64::from(poisoned_healthy));
-        let byz_blocked_bps = if evict_denom > 0 {
-            ((st.total_trust_evictions * 10_000) / evict_denom).min(10_000) as u32
-        } else {
-            0
-        };
+        let stale_bps = (u64::from(stale_agents) * 10_000)
+            .checked_div(u64::from(healthy_total))
+            .unwrap_or(0) as u32;
+        let evict_denom = st
+            .total_trust_evictions
+            .saturating_add(u64::from(poisoned_healthy));
+        let byz_blocked_bps = (st.total_trust_evictions * 10_000)
+            .checked_div(evict_denom)
+            .unwrap_or(0)
+            .min(10_000) as u32;
 
         self.metrics[0] = self.n_agents as u32;
         self.metrics[1] = st.tick as u32;
