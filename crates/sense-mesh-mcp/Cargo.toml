@@ -1,0 +1,15 @@
+[package]
+name = "sense-mesh-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Zero-dependency Pure-Rust MCP server and PreToolUse stale-read hooks for sense-mesh"
+
+[[bin]]
+name = "sense-mesh"
+path = "src/main.rs"
+
+[dependencies]
+sense-mesh-core = { workspace = true }
