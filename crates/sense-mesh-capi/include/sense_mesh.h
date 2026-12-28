@@ -1,6 +1,6 @@
 /*
  * sense-mesh C-ABI header (v1.0.1)
- * License: AGPL-3.0-only (commercial licensing: Telegram @morethanjun)
+ * License: MIT
  *
  * Embeds coherent 1.58-bit swarm memory into Unity (C# P/Invoke), Unreal (C++),
  * Godot (GDExtension), Go (cgo), and C/C++ engines with zero external dependencies.

@@ -6,7 +6,7 @@ version: 1.0.1
 date-released: 2026-12-28
 url: "https://github.com/gohaisee/sense-mesh"
 repository-code: "https://github.com/gohaisee/sense-mesh"
-license: AGPL-3.0-only
+license: MIT
 authors:
   - family-names: "Bondarev"
     given-names: "Nikita"

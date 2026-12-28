@@ -215,8 +215,7 @@ Open `http://127.0.0.1:8080` in your browser to interact with 600 to 1,000 live 
 
 ---
 
-## License and Commercial Use
+## License
 
-- **Open Source**: Licensed under [`AGPL-3.0-only`](LICENSE).
-- **Commercial License**: For proprietary closed-source network services that require a non-AGPL license, contact Nikita Bondarev via Telegram `@morethanjun` or email `ohmyroronoa@gmail.com`.
+- **License**: Licensed under the [`MIT`](LICENSE) License.
 - **Base Core**: Built on [`sense-core`](https://github.com/gohaisee/sense) (`v1.1.0`, DOI [`10.5281/zenodo.25616830`](https://doi.org/10.5281/zenodo.25616830)).
