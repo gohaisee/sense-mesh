@@ -1,5 +1,5 @@
 /*
- * sense-mesh C-ABI header (v1.0.0)
+ * sense-mesh C-ABI header (v1.0.1)
  * License: AGPL-3.0-only (commercial licensing: Telegram @morethanjun)
  *
  * Embeds coherent 1.58-bit swarm memory into Unity (C# P/Invoke), Unreal (C++),
@@ -81,6 +81,11 @@ int32_t sense_mesh_build_topology(
     uint32_t intra_degree,
     uint32_t cross_degree
 );
+int32_t sense_mesh_connect_peers(
+    SenseMeshHandle *handle,
+    uint32_t agent_a,
+    uint32_t agent_b
+);
 
 /* Mutations & Verification */
 int32_t sense_mesh_write(
@@ -132,6 +137,19 @@ int32_t sense_mesh_query_agent(
     uint32_t top_k,
     SenseMeshQueryHitC **out_hits_ptr,
     size_t *out_hits_len
+);
+/*
+ * Fetch fact payload bytes for reader_agent under fail-closed ScopePolicy ACL.
+ * Returns SENSE_MESH_ERR_OP if access is denied or (fact_key, epoch) does not exist.
+ * Free returned buffer with sense_mesh_free_bytes().
+ */
+int32_t sense_mesh_get_payload(
+    const SenseMeshHandle *handle,
+    uint32_t reader_agent,
+    uint64_t fact_key,
+    uint64_t epoch,
+    uint8_t **out_buf_ptr,
+    size_t *out_buf_len
 );
 int32_t sense_mesh_gc(
     SenseMeshHandle *handle,

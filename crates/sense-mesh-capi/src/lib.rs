@@ -172,6 +172,25 @@ mod ffi {
     }
 
     #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn sense_mesh_connect_peers(
+        handle: *mut SenseMeshHandle,
+        agent_a: u32,
+        agent_b: u32,
+    ) -> i32 {
+        guard_code(|| {
+            if handle.is_null() {
+                return SENSE_MESH_ERR_NULL;
+            }
+            // SAFETY: non-null handle checked above.
+            let mesh = unsafe { &mut (*handle).inner };
+            match mesh.connect_peers(AgentId(agent_a), AgentId(agent_b)) {
+                Ok(()) => SENSE_MESH_OK,
+                Err(_) => SENSE_MESH_ERR_OP,
+            }
+        })
+    }
+
+    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn sense_mesh_write(
         handle: *mut SenseMeshHandle,
         author: u32,
@@ -420,6 +439,43 @@ mod ffi {
     }
 
     #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn sense_mesh_get_payload(
+        handle: *const SenseMeshHandle,
+        reader_agent: u32,
+        fact_key: u64,
+        epoch: u64,
+        out_buf_ptr: *mut *mut u8,
+        out_buf_len: *mut usize,
+    ) -> i32 {
+        guard_code(|| {
+            if handle.is_null() || out_buf_ptr.is_null() || out_buf_len.is_null() {
+                return SENSE_MESH_ERR_NULL;
+            }
+            // SAFETY: non-null handle checked above.
+            let mesh = unsafe { &(*handle).inner };
+            let payload = match mesh.get_payload(AgentId(reader_agent), FactKey(fact_key), epoch) {
+                Ok(Some(p)) => p,
+                Ok(None) | Err(_) => return SENSE_MESH_ERR_OP,
+            };
+            let mut boxed = payload.as_bytes().to_vec().into_boxed_slice();
+            let len = boxed.len();
+            let ptr_out = if len == 0 {
+                ptr::null_mut()
+            } else {
+                let p = boxed.as_mut_ptr();
+                core::mem::forget(boxed);
+                p
+            };
+            // SAFETY: non-null output pointers validated above.
+            unsafe {
+                *out_buf_ptr = ptr_out;
+                *out_buf_len = len;
+            }
+            SENSE_MESH_OK
+        })
+    }
+
+    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn sense_mesh_gc(
         handle: *mut SenseMeshHandle,
         keep_history_epochs: u64,
@@ -552,11 +608,11 @@ mod ffi {
 }
 
 pub use ffi::{
-    sense_mesh_add_agent, sense_mesh_build_topology, sense_mesh_create, sense_mesh_destroy,
-    sense_mesh_free_bytes, sense_mesh_free_hits, sense_mesh_gc, sense_mesh_load_snapshot,
-    sense_mesh_query_agent, sense_mesh_report_verification, sense_mesh_retract,
-    sense_mesh_save_snapshot, sense_mesh_stats, sense_mesh_supersede, sense_mesh_tick_gossip,
-    sense_mesh_write,
+    sense_mesh_add_agent, sense_mesh_build_topology, sense_mesh_connect_peers, sense_mesh_create,
+    sense_mesh_destroy, sense_mesh_free_bytes, sense_mesh_free_hits, sense_mesh_gc,
+    sense_mesh_get_payload, sense_mesh_load_snapshot, sense_mesh_query_agent,
+    sense_mesh_report_verification, sense_mesh_retract, sense_mesh_save_snapshot, sense_mesh_stats,
+    sense_mesh_supersede, sense_mesh_tick_gossip, sense_mesh_write,
 };
 
 #[cfg(test)]
@@ -675,6 +731,101 @@ mod tests {
 
             sense_mesh_destroy(h);
             sense_mesh_destroy(h2);
+        }
+    }
+
+    #[test]
+    fn capi_connect_peers_and_scoped_get_payload_acl() {
+        unsafe {
+            assert_eq!(sense_mesh_connect_peers(ptr::null_mut(), 0, 1), SENSE_MESH_ERR_NULL);
+            assert_eq!(
+                sense_mesh_get_payload(ptr::null(), 0, 1, 1, ptr::null_mut(), ptr::null_mut()),
+                SENSE_MESH_ERR_NULL
+            );
+
+            let h = sense_mesh_create(0, 1, 32, 9001);
+            assert!(!h.is_null());
+
+            let (mut g0_a, mut g0_b, mut g1_c) = (0u32, 0u32, 0u32);
+            assert_eq!(sense_mesh_add_agent(h, 0, &mut g0_a), SENSE_MESH_OK);
+            assert_eq!(sense_mesh_add_agent(h, 0, &mut g0_b), SENSE_MESH_OK);
+            assert_eq!(sense_mesh_add_agent(h, 1, &mut g1_c), SENSE_MESH_OK);
+
+            // Connect peers manually without build_small_world_topology
+            assert_eq!(sense_mesh_connect_peers(h, g0_a, g0_b), SENSE_MESH_OK);
+            assert_eq!(sense_mesh_connect_peers(h, g0_a, g1_c), SENSE_MESH_OK);
+            assert_eq!(sense_mesh_connect_peers(h, g0_a, 999), SENSE_MESH_ERR_OP);
+
+            let mut vec = [0.0f32; 64];
+            for (i, x) in vec.iter_mut().enumerate() {
+                *x = ((i as f32) * 0.17).cos();
+            }
+
+            let priv_msg = b"agent0 private note";
+            let grp_msg = b"group0 secret plan";
+            let pub_msg = b"public announcement";
+            let (mut ep_priv, mut ep_grp, mut ep_pub) = (0u64, 0u64, 0u64);
+
+            assert_eq!(
+                sense_mesh_write(
+                    h, g0_a, 100, 0, 0, vec.as_ptr(), vec.len(), priv_msg.as_ptr(), priv_msg.len(),
+                    &mut ep_priv
+                ),
+                SENSE_MESH_OK
+            );
+            assert_eq!(
+                sense_mesh_write(
+                    h, g0_a, 200, 1, 0, vec.as_ptr(), vec.len(), grp_msg.as_ptr(), grp_msg.len(),
+                    &mut ep_grp
+                ),
+                SENSE_MESH_OK
+            );
+            assert_eq!(
+                sense_mesh_write(
+                    h, g0_a, 300, 2, 0, vec.as_ptr(), vec.len(), pub_msg.as_ptr(), pub_msg.len(),
+                    &mut ep_pub
+                ),
+                SENSE_MESH_OK
+            );
+
+            // Gossip across the manually connected links
+            let mut sent = 0u64;
+            assert_eq!(sense_mesh_tick_gossip(h, &mut sent), SENSE_MESH_OK);
+            assert!(sent > 0);
+
+            let read_payload = |reader: u32, fk: u64, ep: u64| -> Result<Vec<u8>, i32> {
+                let mut buf: *mut u8 = ptr::null_mut();
+                let mut len = 0usize;
+                let rc = sense_mesh_get_payload(h, reader, fk, ep, &mut buf, &mut len);
+                if rc != SENSE_MESH_OK {
+                    return Err(rc);
+                }
+                let out = if len == 0 {
+                    Vec::new()
+                } else {
+                    core::slice::from_raw_parts(buf, len).to_vec()
+                };
+                sense_mesh_free_bytes(buf, len);
+                Ok(out)
+            };
+
+            // 1. Own Private -> allowed for author, denied for everyone else
+            assert_eq!(read_payload(g0_a, 100, ep_priv), Ok(priv_msg.to_vec()));
+            assert_eq!(read_payload(g0_b, 100, ep_priv), Err(SENSE_MESH_ERR_OP));
+            assert_eq!(read_payload(g1_c, 100, ep_priv), Err(SENSE_MESH_ERR_OP));
+
+            // 2. Group(0) -> allowed for Group 0 members, denied for Group 1 outsider
+            assert_eq!(read_payload(g0_a, 200, ep_grp), Ok(grp_msg.to_vec()));
+            assert_eq!(read_payload(g0_b, 200, ep_grp), Ok(grp_msg.to_vec()));
+            assert_eq!(read_payload(g1_c, 200, ep_grp), Err(SENSE_MESH_ERR_OP));
+
+            // 3. Public -> allowed for all agents
+            assert_eq!(read_payload(g1_c, 300, ep_pub), Ok(pub_msg.to_vec()));
+
+            // 4. Missing fact/epoch -> SENSE_MESH_ERR_OP
+            assert_eq!(read_payload(g0_a, 999, 1), Err(SENSE_MESH_ERR_OP));
+
+            sense_mesh_destroy(h);
         }
     }
 }
