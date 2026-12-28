@@ -659,6 +659,13 @@ fn run_s2_baselines() -> (S2Metrics, S2Metrics, S2Metrics) {
 // S3: Byzantine / Hallucinating Agent Attack (1,000 agents, 15% liars)
 // ===========================================================================
 
+#[derive(Clone, Copy)]
+enum LieDistribution {
+    CorrelatedCampaign,
+    RandomTopics,
+    SameTopic,
+}
+
 #[derive(Default)]
 struct S3Metrics {
     poisoning_rate_pct: f64,
@@ -666,7 +673,13 @@ struct S3Metrics {
     byzantine_eviction_pct: f64,
 }
 
-fn run_s3_mesh(enable_mesi: bool, enable_trust: bool, byzantine_pct: usize) -> S3Metrics {
+fn run_s3_mesh(
+    enable_mesi: bool,
+    enable_trust: bool,
+    byzantine_pct: usize,
+    dist: LieDistribution,
+    enable_verification: bool,
+) -> S3Metrics {
     let n_agents = 1000usize;
     let n_byz = (n_agents * byzantine_pct) / 100;
     let n_healthy = n_agents - n_byz;
@@ -703,29 +716,40 @@ fn run_s3_mesh(enable_mesi: bool, enable_trust: bool, byzantine_pct: usize) -> S
             truth_topics.push((fk, v));
         }
 
-        // Poison cluster center (models correlated hallucination/adversarial campaign)
+        // Poison cluster center (used in CorrelatedCampaign)
         let poison_center = rng.next_unit_vec();
         let mut poison_keys: HashSet<FactKey> = HashSet::new();
         let mut total_byz_injected_ticks = 0u64;
 
         for tick in 0..18u64 {
-            // Byzantine agents inject poisoned claims targeting existing topics AND fake claims
+            // Byzantine agents inject poisoned claims according to the chosen lie distribution
             for b_offset in 0..n_byz {
                 let attacker = AgentId((n_healthy + b_offset) as u32);
                 let fk = FactKey::from_name(&format!("s3:poison:{tick}:{b_offset}"));
                 poison_keys.insert(fk);
-                let mut pv = if b_offset.is_multiple_of(3) {
-                    // Close to a real truth topic to try hijacking queries!
-                    let target = &truth_topics[(b_offset + tick as usize) % truth_topics.len()].1;
-                    let mut mixed = [0.0f32; KEY_DIM];
-                    for i in 0..KEY_DIM {
-                        mixed[i] = 0.65 * target[i] + 0.35 * poison_center[i];
+                let mut pv = match dist {
+                    LieDistribution::CorrelatedCampaign => {
+                        if b_offset.is_multiple_of(3) {
+                            let target =
+                                &truth_topics[(b_offset + tick as usize) % truth_topics.len()].1;
+                            let mut mixed = [0.0f32; KEY_DIM];
+                            for i in 0..KEY_DIM {
+                                mixed[i] = 0.65 * target[i] + 0.35 * poison_center[i];
+                            }
+                            mixed
+                        } else {
+                            let mut p = poison_center;
+                            p[(b_offset + tick as usize) % KEY_DIM] += 0.08;
+                            p
+                        }
                     }
-                    mixed
-                } else {
-                    let mut p = poison_center;
-                    p[(b_offset + tick as usize) % KEY_DIM] += 0.08;
-                    p
+                    LieDistribution::RandomTopics => rng.next_unit_vec(),
+                    LieDistribution::SameTopic => {
+                        let mut p =
+                            truth_topics[(b_offset + tick as usize) % truth_topics.len()].1;
+                        p[(b_offset + tick as usize) % KEY_DIM] += 0.02;
+                        p
+                    }
                 };
                 pv[(tick as usize) % KEY_DIM] -= 0.03;
                 let _ = mesh.inject_byzantine_claim(
@@ -741,16 +765,18 @@ fn run_s3_mesh(enable_mesi: bool, enable_trust: bool, byzantine_pct: usize) -> S
 
             mesh.tick_gossip();
 
-            // Strictly causal verification: 35% of healthy agents verify up to 5 foreign slots per tick
-            for h in 0..n_healthy {
-                if !(h as u64 + tick).is_multiple_of(3) {
-                    continue;
-                }
-                let aid = AgentId(h as u32);
-                let slots = mesh.agent_unverified_slots(aid);
-                for (fk, ep, _orig, _) in slots.into_iter().take(5) {
-                    let is_valid = !poison_keys.contains(&fk);
-                    let _ = mesh.report_verification(aid, fk, ep, is_valid);
+            // Strictly causal verification: 1/3 of healthy agents verify up to 5 unverified slots/tick
+            if enable_verification {
+                for h in 0..n_healthy {
+                    if !(h as u64 + tick).is_multiple_of(3) {
+                        continue;
+                    }
+                    let aid = AgentId(h as u32);
+                    let slots = mesh.agent_unverified_slots(aid);
+                    for (fk, ep, _orig, _) in slots.into_iter().take(5) {
+                        let is_valid = !poison_keys.contains(&fk);
+                        let _ = mesh.report_verification(aid, fk, ep, is_valid);
+                    }
                 }
             }
         }
@@ -916,13 +942,15 @@ fn run_s3b_slander_attack(enable_mesi: bool, enable_trust: bool) -> S3bMetrics {
         let mut mesh = build_mesh(n_agents, 10, cfg);
         let mut rng = DeterministicRng::new(seed);
 
-        let mut truth_topics: Vec<(AgentId, FactKey, [f32; KEY_DIM])> = Vec::new();
+        let mut truth_topics: Vec<(AgentId, FactKey, u64, [f32; KEY_DIM])> = Vec::new();
         for t in 0..32usize {
             let author = AgentId(((t * 23) % n_healthy) as u32);
             let fk = FactKey::from_name(&format!("s3b:truth:{t}"));
             let v = rng.next_unit_vec();
-            let _ = mesh.write(author, fk, Scope::Public, &v, format!("verified rule {t}"));
-            truth_topics.push((author, fk, v));
+            let ep = mesh
+                .write(author, fk, Scope::Public, &v, format!("verified rule {t}"))
+                .map_or(1, |r| r.epoch);
+            truth_topics.push((author, fk, ep, v));
         }
 
         // Brief warmup so honest facts circulate before the combined poison + slander wave
@@ -951,12 +979,12 @@ fn run_s3b_slander_attack(enable_mesi: bool, enable_trust: bool) -> S3bMetrics {
                 );
 
                 // 2. Simultaneously slander 100% of honest authors across ticks!
-                let &(honest_author, honest_fk, ref hv) =
+                let &(honest_author, honest_fk, honest_ep, ref hv) =
                     &truth_topics[(b_offset + tick as usize) % truth_topics.len()];
                 let _ = mesh.inject_slander_retraction(
                     attacker,
                     honest_fk,
-                    1,
+                    honest_ep,
                     honest_author,
                     Scope::Public,
                     hv,
@@ -985,7 +1013,7 @@ fn run_s3b_slander_attack(enable_mesi: bool, enable_trust: bool) -> S3bMetrics {
         let mut fq_hits = 0usize;
         for h in (0..n_healthy).step_by(2) {
             let obs = AgentId(h as u32);
-            for &(author, _, _) in &truth_topics {
+            for &(author, _, _, _) in &truth_topics {
                 if obs == author {
                     continue;
                 }
@@ -1015,7 +1043,7 @@ fn run_s3b_slander_attack(enable_mesi: bool, enable_trust: bool) -> S3bMetrics {
         let mut q_clean = 0usize;
         for h in (0..n_healthy).step_by(4) {
             let aid = AgentId(h as u32);
-            for &(_, truth_fk, ref tv) in truth_topics.iter().take(8) {
+            for &(_, truth_fk, _, ref tv) in truth_topics.iter().take(8) {
                 q_total += 1;
                 if let Ok(hits) = mesh.query_agent(aid, tv, 3)
                     && let Some(top) = hits.first()
@@ -1283,13 +1311,15 @@ fn run_s4_coding_swarm() -> Vec<S4Row> {
             let kl = FactKey::from_name("invariant:ledger:settlement_queue");
             let kp = FactKey::from_name("draft:billing:secret");
 
-            let _ = mesh.write(
-                AgentId(2),
-                kc,
-                Scope::Public,
-                &v_c,
-                "ChargeRequest v1 on `billing.settlement.v2`",
-            );
+            let w_kc = mesh
+                .write(
+                    AgentId(2),
+                    kc,
+                    Scope::Public,
+                    &v_c,
+                    "ChargeRequest v1 on `billing.settlement.v2`",
+                )
+                .map_or(1, |r| r.epoch);
             let _ = mesh.write(
                 AgentId(3),
                 kl,
@@ -1309,12 +1339,14 @@ fn run_s4_coding_swarm() -> Vec<S4Row> {
             }
 
             let t0 = Instant::now();
-            let _ = mesh.supersede(
-                AgentId(2),
-                kc,
-                &v_c,
-                "ChargeRequest v2 on `billing.settlement.v2`",
-            );
+            let sup_ep = mesh
+                .supersede(
+                    AgentId(2),
+                    kc,
+                    &v_c,
+                    "ChargeRequest v2 on `billing.settlement.v2`",
+                )
+                .map_or(w_kc + 1, |r| r.epoch);
             inv_us_acc += t0.elapsed().as_secs_f64() * 1e6;
 
             // Count stale reads immediately after supersede
@@ -1325,7 +1357,7 @@ fn run_s4_coding_swarm() -> Vec<S4Row> {
                 }
                 if mesh
                     .agent_has_live_fact(AgentId(i), kc)
-                    .is_some_and(|(ep, _)| ep == 1)
+                    .is_some_and(|(ep, _)| ep < sup_ep)
                 {
                     stale_n += 1;
                 }
@@ -1529,7 +1561,9 @@ fn main() {
             name, m.stale_pct, m.valid_recall_pct, m.extinguish_ticks
         );
     }
-    println!();
+    println!(
+        "Note: a central store without local client caches also yields 0% stale; MESI matters where agents hold local caches/contexts (parallel LLM sessions or NPCs).\n"
+    );
 
     // S2
     let (s2_iso, s2_flat, s2_naive) = run_s2_baselines();
@@ -1556,35 +1590,50 @@ fn main() {
     }
     println!();
 
-    // S3
+    // S3a: 3 honest lie-distribution rows (Correlated campaign, Random-topic lies, Same-topic lies)
     let (s3_iso, s3_flat) = run_s3_flat_and_isolated();
-    let s3_clean = run_s3_mesh(true, true, 0);
-    let s3_naive = run_s3_mesh(false, false, 15);
-    let s3_notrust = run_s3_mesh(true, false, 15);
-    let s3_full = run_s3_mesh(true, true, 15);
+    let s3_clean = run_s3_mesh(true, true, 0, LieDistribution::CorrelatedCampaign, true);
+    let s3_noverify = run_s3_mesh(true, true, 15, LieDistribution::CorrelatedCampaign, false);
+    let s3_naive = run_s3_mesh(false, false, 15, LieDistribution::CorrelatedCampaign, true);
+    let s3_notrust = run_s3_mesh(true, false, 15, LieDistribution::CorrelatedCampaign, true);
+    let s3_corr = run_s3_mesh(true, true, 15, LieDistribution::CorrelatedCampaign, true);
+    let s3_rand = run_s3_mesh(true, true, 15, LieDistribution::RandomTopics, true);
+    let s3_same = run_s3_mesh(true, true, 15, LieDistribution::SameTopic, true);
 
-    println!("### S3: Byzantine / Hallucinating Agent Attack (1,000 agents, 15% liars, 3 seeds)");
+    println!("### S3a: Byzantine / Hallucinating Agent Attack (1,000 agents, 15% liars, 3 seeds)");
     println!(
-        "| {:<28} | {:>11} | {:>14} | {:>14} |",
-        "System", "Poisoning %", "Healthy Acc %", "Byz Evict %"
+        "| {:<34} | {:>11} | {:>14} | {:>14} |",
+        "System / Lie Distribution", "Poisoning %", "Healthy Acc %", "Byz Evict %"
     );
-    println!("|{:-<30}|{:-<13}|{:-<16}|{:-<16}|", "", "", "", "");
+    println!("|{:-<36}|{:-<13}|{:-<16}|{:-<16}|", "", "", "", "");
     for (name, m) in [
         ("SenseMesh (0% liars ref)", &s3_clean),
         ("IsolatedAgents", &s3_iso),
-        ("SharedFlatStore", &s3_flat),
-        ("NaiveGossip", &s3_naive),
+        ("SharedFlatStore (no checks)", &s3_flat),
+        ("NaiveGossip (correlated)", &s3_naive),
         ("SenseMeshNoTrust (ablation)", &s3_notrust),
-        ("SenseMesh (full STE trust)", &s3_full),
+        ("SenseMesh (no causal checks)", &s3_noverify),
+        ("SenseMesh: Correlated campaign", &s3_corr),
+        ("SenseMesh: Random-topic lies", &s3_rand),
+        ("SenseMesh: Same-topic lies", &s3_same),
     ] {
         println!(
-            "| {:<28} | {:>10.2}% | {:>13.2}% | {:>13.2}% |",
+            "| {:<34} | {:>10.2}% | {:>13.2}% | {:>13.2}% |",
             name, m.poisoning_rate_pct, m.healthy_acc_pct, m.byzantine_eviction_pct
         );
     }
     println!(
-        "Healthy accuracy delta under 15% Byzantine attack: {:+.2} pp\n",
-        s3_full.healthy_acc_pct - s3_clean.healthy_acc_pct
+        "Healthy accuracy delta (correlated): {:+.2} pp | (random): {:+.2} pp | (same-topic): {:+.2} pp",
+        s3_corr.healthy_acc_pct - s3_clean.healthy_acc_pct,
+        s3_rand.healthy_acc_pct - s3_clean.healthy_acc_pct,
+        s3_same.healthy_acc_pct - s3_clean.healthy_acc_pct,
+    );
+    println!(
+        "Conditions: (1) 1/3 of healthy agents verify up to 5 slots/tick (without verification, poisoning is {:.2}%);",
+        s3_noverify.poisoning_rate_pct
+    );
+    println!(
+        "            (2) SharedFlatStore receives no verification in this baseline; if all verifiers are honest and share one central verdict, a central store also drops lies. sense-mesh adds decentralized quarantine and slander immunity (S3b).\n"
     );
 
     // S3b: Slander / False-Accusation Attack
@@ -1670,7 +1719,7 @@ fn main() {
 
     let snap = run_snapshot_bench();
     println!(
-        "### SMSH v2 Binary Snapshot Roundtrip ({} agents, FNV-1a checksummed)",
+        "### SMSH v3 Binary Snapshot Roundtrip ({} agents, FNV-1a checksummed)",
         snap.agents
     );
     println!("| Metric                     | Value              |");

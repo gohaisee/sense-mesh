@@ -1,4 +1,4 @@
-# sense-mesh Benchmarks (v1.0.1)
+# sense-mesh Benchmarks (v1.1.0)
 
 All results below are reproduced by a single deterministic command with zero external databases, zero GPU, and zero LLM calls:
 
@@ -16,10 +16,10 @@ cargo run --release -p sense-mesh-bench -- --all
 ### Compared Systems
 
 1. `IsolatedAgents`: purely local per-agent caches with no cross-agent gossip.
-2. `SharedFlatStore`: single unscoped flat store (fast lookups, zero privacy isolation, vulnerable to overwriting/poisoning).
+2. `SharedFlatStore`: single unscoped flat store (fast lookups, zero privacy isolation, no verification wired in baseline).
 3. `NaiveGossip`: standard gossip without MESI invalidation, without privacy scopes, and without adaptive trust.
 4. `SenseMeshNoTrust`: ablation with MESI invalidation and fail-closed privacy scopes enabled, but online 1.58-bit STE trust disabled.
-5. `SenseMesh`: full stack (MESI invalidation + mathematical privacy rings + 152-trit online 1.58-bit STE key-cluster head + analytical Beta reputation prior + slander quorum and backfire defense).
+5. `SenseMesh`: full stack (MESI invalidation + mathematical privacy rings + 152-trit online 1.58-bit STE key-cluster head + analytical Beta reputation prior + clean-author gate + slander quorum and backfire defense).
 
 ---
 
@@ -34,9 +34,9 @@ cargo run --release -p sense-mesh-bench -- --all
 | `NaiveGossip` | 99.99% | 99.99% | 12.0+ (never) |
 | `SenseMeshNoTrust (DirPush)` | 0.00% | 100.00% | 0.0 |
 | `SenseMesh (DirectoryPush)` | **0.00%** | **100.00%** | **0.0** |
-| `SenseMesh (GossipRetract)` | **0.00%** | **100.00%** | **5.7** |
+| `SenseMesh (GossipRetract)` | **0.00%** | **99.99%** | **2.7** |
 
-Both MESI modes (`DirectoryPush` for coordinated swarms and decentralized `GossipRetraction` with tombstones and snoop counter-invalidation) drive stale propagation to `0.00%` while preserving `100.00%` recall on live facts.
+Note: a simple central store without local client caches also yields `0%` stale; MESI invalidation matters where each agent holds a local cache or context window (such as parallel LLM coding sessions or NPCs). Both MESI modes (`DirectoryPush` and decentralized `GossipRetraction` with wave-aware tombstones and snoop counter-invalidation) drive stale propagation to `0.00%`.
 
 ---
 
@@ -56,23 +56,31 @@ Fail-closed `ScopePolicy` enforcement across gossip push, lazy payload fetch, an
 
 ---
 
-## S3a: Byzantine and Hallucinating Agent Attack (+ Ablation)
+## S3a: Byzantine and Hallucinating Agent Attack (+ Ablation + 3 Lie Distributions)
 
-1,000 agents across 10 groups, with 15% (150 agents) running a **correlated hallucination campaign** (2/3 clustered poison spam + 1/3 near-duplicate topic hijacks blended with the poison cluster) every tick for 18 ticks. Healthy agents verify up to 5 unverified resident foreign slots per turn causally (newest-first, identical order across all systems).
+1,000 agents across 10 groups, with 15% (150 agents) injecting false claims every tick for 18 ticks under three distinct lie distributions:
+1. **Correlated campaign**: 2/3 clustered poison spam around an adversarial topic center + 1/3 near-duplicate topic hijacks blended with the poison cluster.
+2. **Random-topic lies**: fresh independent random unit vectors per lie (tests per-peer reputation without topic correlation).
+3. **Same-topic lies**: false claims placed directly on the same topic vectors as legitimate truth facts (tests defense under clean-author protection where same-topic honest authors must not be dropped).
 
 `Byzantine Eviction %` is measured strictly as **flow/flow**: `byz_trust_evicted / (byz_trust_evicted + byz_accepted)` across all Byzantine envelope deliveries over the full 18-tick run (including cold-start ticks before agents observe their first refutation).
 
-| System | Poisoning Rate % | Healthy Accuracy % | Byzantine Eviction % (flow/flow) |
+| System / Lie Distribution | Poisoning Rate % | Healthy Accuracy % | Byzantine Eviction % (flow/flow) |
 |---|---:|---:|---:|
 | `SenseMesh (0% liars ref)` | 0.00% | 99.97% | 0.00% |
 | `IsolatedAgents` | 0.00% | 0.12% | 0.00% |
-| `SharedFlatStore` | 82.42% | 16.67% | 0.00% |
-| `NaiveGossip` | 56.09% | 92.37% | 0.00% |
+| `SharedFlatStore (no checks)` | 82.42% | 4.17% | 0.00% |
+| `NaiveGossip (correlated)` | 56.09% | 92.37% | 0.00% |
 | `SenseMeshNoTrust (ablation)` | 56.09% | 92.37% | 0.00% |
-| `SenseMesh (full STE trust)` | **7.77%** | **95.93%** | **52.74%** |
+| `SenseMesh (no causal checks)` | 65.02% | 87.48% | 0.00% |
+| `SenseMesh: Correlated campaign` | **24.37%** | **98.98%** (-0.98 pp) | **45.44%** |
+| `SenseMesh: Random-topic lies` | 53.72% | 93.70% (-6.27 pp) | 17.13% |
+| `SenseMesh: Same-topic lies` | 53.38% | 88.87% (-11.10 pp) | 20.87% |
 
-- Healthy accuracy delta under 15% active Byzantine flooding: **-4.04 pp** (`99.97%` -> `95.93%`).
-- Ablation impact (`SenseMesh` vs `SenseMeshNoTrust`): resident poisoning drops by **7.2x** (`56.09%` -> `7.77%`) and cumulative flow/flow gate eviction rises from `0.00%` to `52.74%`.
+Experiment conditions:
+1. **Causal verification rate**: 1/3 of healthy agents verify up to 5 unverified resident foreign slots per tick (newest-first, identical order across all mesh configurations). Without causal verification, poisoning reaches `65.02%` (trust learns strictly from post-acceptance verification signals).
+2. **`SharedFlatStore` baseline note**: In this baseline `SharedFlatStore` receives no verification reports. If all verifiers are honest and share one central verdict, a central store also removes verified lies; `sense-mesh`'s advantage is decentralized per-agent quarantine without a single moderator and resilience against malicious verifiers/slander (`S3b`).
+3. **Why correlated vs random/same-topic differ**: On correlated hallucination campaigns, the 152-trit 1.58-bit STE key-cluster head generalizes from refuted rumors to unseen lies in the same cluster while keeping healthy accuracy at `98.98%` (`-0.98 pp`). On uncorrelated random-topic and same-topic lies, protection comes primarily from per-peer Beta quarantine (`17.13%` and `20.87%` flow/flow gate eviction) while the clean-author gate prevents false eviction of honest authors writing on the same topics.
 
 ---
 
@@ -84,9 +92,9 @@ Fail-closed `ScopePolicy` enforcement across gossip push, lazy payload fetch, an
 |---|---:|---:|---:|---:|---:|
 | `NaiveGossip` | 0.00% | 99.86% | 32.47% | 0 | 0 |
 | `SenseMeshNoTrust (ablation)` | 0.00% | 99.88% | 33.35% | 0 | 0 |
-| `SenseMesh (Quorum+Backfire)` | **0.00%** | **99.82%** | **0.04%** | **6,224** | **1,708** |
+| `SenseMesh (Quorum+Backfire)` | **0.00%** | **99.94%** | **0.10%** | **6,242** | **1,450** |
 
-Honest authors experience strictly `0.00%` false quarantines while slanderers trigger `1,708` local backfire penalties and resident poisoning drops by >800x (`33.35%` -> `0.04%`).
+Honest authors experience strictly `0.00%` false quarantines while slanderers trigger `1,450` local backfire penalties and resident poisoning drops by >300x (`33.35%` -> `0.10%`).
 
 ---
 
@@ -96,11 +104,11 @@ Honest authors experience strictly `0.00%` false quarantines while slanderers tr
 
 | System | Stale Reads % (Immediate) | Invalidation Latency (us) | Private Draft Leaks | 2-Hop Impact Discovery % |
 |---|---:|---:|---:|---:|
-| `IsolatedAgents` | 0.00% | 0.58 | 0 | 0.0% |
-| `SharedFlatStore` | 0.00% | 0.56 | 27 | 0.0% |
-| `NaiveGossip` | 100.00% | 5.15 | 0 | 100.0% |
-| `SenseMeshNoTrust` | 0.00% | 5.42 | 0 | 100.0% |
-| `SenseMesh` | **0.00%** | **7.19** | **0** | **100.0%** |
+| `IsolatedAgents` | 0.00% | 0.57 | 0 | 0.0% |
+| `SharedFlatStore` | 0.00% | 0.58 | 27 | 0.0% |
+| `NaiveGossip` | 100.00% | 6.18 | 0 | 100.0% |
+| `SenseMeshNoTrust` | 0.00% | 7.49 | 0 | 100.0% |
+| `SenseMesh` | **0.00%** | **5.96** | **0** | **100.0%** |
 
 ---
 
@@ -111,13 +119,13 @@ Honest authors experience strictly `0.00%` false quarantines while slanderers tr
 | Metric | Value |
 |---|---:|
 | Agents | 10,000 |
-| Process Peak RSS (OS) | 99.45 MB |
-| Estimated Mesh RAM | 54.43 MB |
-| Topology + Init Time | 2.98 ms |
-| Full 10,000-Agent Tick | 75.49 ms |
-| 1,000-Agent Slice Tick | 7,713.3 us |
-| Per-Agent Gossip Cost | 7.55 us |
-| Query Throughput | 726,821 queries/sec |
+| Process Peak RSS (OS) | 110.78 MB |
+| Estimated Mesh RAM | 61.53 MB |
+| Topology + Init Time | 2.95 ms |
+| Full 10,000-Agent Tick | 74.45 ms |
+| 1,000-Agent Slice Tick | 6,910.5 us |
+| Per-Agent Gossip Cost | 7.44 us |
+| Query Throughput | 560,604 queries/sec |
 | Gossip Envelope Size | 40 bytes |
 
 ---
@@ -128,23 +136,23 @@ Continuous loop of 100,000 writes, supersedes, retractions, gossip ticks, and By
 
 | Checkpoint | Live Payloads | MicroGraph Docs | Est. RAM (KB) | Auto + Manual GC Runs |
 |---|---:|---:|---:|---:|
-| 10K ops | 72 | 40 | 378.7 | 38 |
-| 25K ops | 73 | 40 | 749.0 | 95 |
-| 50K ops | 72 | 40 | 724.8 | 189 |
-| 100K ops | 72 | 40 | 670.4 | 377 |
+| 10K ops | 73 | 40 | 971.7 | 38 |
+| 25K ops | 72 | 40 | 811.9 | 95 |
+| 50K ops | 71 | 40 | 552.7 | 189 |
+| 100K ops | 71 | 40 | 604.0 | 377 |
 
-Per-agent 256-slot `TombstoneTable`s fill to capacity by 25K ops; across `25K -> 50K -> 100K` ops memory holds a strict constant plateau with `0` lost live facts.
+Per-agent 256-slot `TombstoneTable`s fill to capacity by 25K ops; across `25K -> 50K -> 100K` ops memory holds a bounded plateau with `0` lost live facts.
 
 ---
 
-## SMSH v2 Binary Snapshot Roundtrip
+## SMSH v3 Binary Snapshot Roundtrip
 
-1,000 agents with live L1 slots, tombstones, local refutation tables, shared payloads, and learned 152-trit 1.58-bit STE trust weights serialized to checksummed `SMSH v2` bytes (FNV-1a 32-bit integrity check) and reloaded from scratch.
+1,000 agents with live L1 slots, monotonic `global_epoch`, read receipts, leases, file bindings, tombstones, local refutation tables, `(fact_key, epoch, origin)` shared payloads, and learned 152-trit 1.58-bit STE trust weights serialized to checksummed `SMSH v3` bytes (FNV-1a 32-bit integrity check) and reloaded from scratch.
 
 | Metric | Value |
 |---|---:|
 | Agents | 1,000 |
-| Snapshot Size | 3,264.88 KB |
-| Save Latency | 4.42 ms |
-| Load + Verify Latency | 4.37 ms |
+| Snapshot Size | 3,272.93 KB |
+| Save Latency | 4.37 ms |
+| Load + Verify Latency | 4.67 ms |
 | Bit-Exact STE Weight & Query Match | 100% |
