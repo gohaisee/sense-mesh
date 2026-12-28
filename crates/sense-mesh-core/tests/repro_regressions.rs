@@ -475,3 +475,39 @@ fn ingest_envelope_bridges_two_independent_meshes_over_40b_wire() {
     assert!(applied);
     assert!(m2.agent_has_live_fact(b2, fk).is_none());
 }
+
+#[test]
+fn query_agent_text_registers_sharer_for_directory_push_invalidations() {
+    let mut m = SenseMesh::new(MeshConfig {
+        coherence_mode: CoherenceMode::DirectoryPush,
+        enable_mesi: true,
+        seed: 77,
+        ..MeshConfig::default()
+    });
+    let a = m.add_agent(GroupId(0)).unwrap();
+    let b = m.add_agent(GroupId(0)).unwrap();
+
+    let fk = k("contract:billing:tax_rate");
+    let v1 = "Billing tax_rate is 18 percent for EU invoices";
+    let v2 = "Billing tax_rate updated to 20 percent for EU invoices";
+    m.write(a, fk, P, &hash_text_64(v1), v1).unwrap();
+
+    // Agent B reads via query_agent_text WITHOUT any prior tick_gossip
+    let hits = m.query_agent_text(b, "billing tax_rate EU", 3).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].fact_key, fk);
+
+    // Agent A supersedes the contract -> B MUST be counted in invalidated_agents and stats
+    let wr = m.supersede(a, fk, &hash_text_64(v2), v2).unwrap();
+    assert!(
+        wr.invalidated_agents >= 1,
+        "expected >= 1 invalidated agent after query_agent_text read, got {}",
+        wr.invalidated_agents
+    );
+    let st = m.stats();
+    assert!(
+        st.total_mesi_invalidations >= 1,
+        "expected total_mesi_invalidations >= 1, got {}",
+        st.total_mesi_invalidations
+    );
+}

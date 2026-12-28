@@ -1087,10 +1087,10 @@ impl SenseMesh {
                     for sharer in stale_sharers {
                         let si = sharer.0 as usize;
                         if si < self.agents.len() {
-                            if self.agents[si]
+                            let evicted = self.agents[si]
                                 .apply_invalidation_at(fact_key, old_ep, now_tick, burst_cap)
-                                .is_some()
-                            {
+                                .is_some();
+                            if evicted || self.agents[si].read_receipts.contains_key(&fact_key) {
                                 invalidated_agents += 1;
                             }
                             if ScopePolicy::can_read(&self.agents[si].identity, author, scope) {
@@ -1257,12 +1257,13 @@ impl SenseMesh {
                 CoherenceMode::DirectoryPush => {
                     for agent_id in affected {
                         let idx = agent_id.0 as usize;
-                        if idx < self.agents.len()
-                            && self.agents[idx]
+                        if idx < self.agents.len() {
+                            let evicted = self.agents[idx]
                                 .apply_invalidation_at(fact_key, tomb_epoch, now_tick, burst_cap)
-                                .is_some()
-                        {
-                            invalidated_agents += 1;
+                                .is_some();
+                            if evicted || self.agents[idx].read_receipts.contains_key(&fact_key) {
+                                invalidated_agents += 1;
+                            }
                         }
                     }
                     // Guarantee author itself is invalidated and queues one backup retraction.
@@ -2783,17 +2784,51 @@ impl SenseMesh {
                 .then_with(|| a.fact_key.cmp(&b.fact_key))
         });
 
-        // 3. Fuse BM25 + SIMD ranks via Reciprocal Rank Fusion (RRF, k = 20.0)
+        // 3. Score BM25 candidates on 1.58-bit SIMD too so previously cached L1 slots
+        // never outrank an uncached exact lexical match solely by cache presence.
+        let q_rot = prepare_query_64(&qvec);
+        let mut simd_pool: Vec<MeshQueryHit> = simd_hits;
+        let mut in_simd: HashSet<FactKey> = simd_pool.iter().map(|h| h.fact_key).collect();
+        for h in &bm25_hits {
+            if !in_simd.insert(h.fact_key) {
+                continue;
+            }
+            let sim_score = if h.scope == Scope::Private {
+                self.agents[ai]
+                    .private_entries
+                    .iter()
+                    .find(|p| p.fact_key == h.fact_key && p.epoch == h.epoch)
+                    .map_or(0.0, |p| score_bit_key(&p.bit_key, &q_rot))
+            } else {
+                self.payloads
+                    .records
+                    .get(&(h.fact_key.0, h.epoch, h.origin))
+                    .map_or(0.0, |rec| score_bit_key(&rec.bit_key, &q_rot))
+            };
+            if sim_score > 0.0 {
+                let mut cloned = h.clone();
+                cloned.score = sim_score;
+                simd_pool.push(cloned);
+            }
+        }
+        simd_pool.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.epoch.cmp(&a.epoch))
+                .then_with(|| a.fact_key.cmp(&b.fact_key))
+        });
+
+        // 4. Fuse BM25 + SIMD ranks via Reciprocal Rank Fusion (RRF, k = 20.0)
         const RRF_K: f32 = 20.0;
         let mut fused: HashMap<FactKey, MeshQueryHit> =
-            HashMap::with_capacity(bm25_hits.len() + simd_hits.len());
+            HashMap::with_capacity(bm25_hits.len() + simd_pool.len());
 
         for (rank, mut hit) in bm25_hits.into_iter().enumerate() {
             let contrib = 1.4 / (RRF_K + (rank as f32) + 1.0);
             hit.score = contrib;
             fused.insert(hit.fact_key, hit);
         }
-        for (rank, mut hit) in simd_hits.into_iter().enumerate() {
+        for (rank, mut hit) in simd_pool.into_iter().enumerate() {
             let contrib = 0.6 / (RRF_K + (rank as f32) + 1.0);
             if let Some(existing) = fused.get_mut(&hit.fact_key) {
                 existing.score += contrib;
@@ -2811,10 +2846,57 @@ impl SenseMesh {
                 .then_with(|| a.fact_key.cmp(&b.fact_key))
         });
         out.truncate(top_k);
+        let tick_u32 = self.tick as u32;
         for h in &out {
             self.agents[ai].record_read_receipt(h.fact_key, h.epoch);
+            if h.scope != Scope::Private
+                && h.origin != reader
+                && self.cfg.coherence_mode == CoherenceMode::DirectoryPush
+            {
+                self.directory.record_sharer(h.fact_key, h.epoch, reader);
+                let has_fresh = self.agents[ai]
+                    .slots
+                    .iter()
+                    .any(|s| s.env.fact_key == h.fact_key.0 && s.env.epoch >= h.epoch);
+                if !has_fresh
+                    && let Some(rec) = self
+                        .payloads
+                        .records
+                        .get(&(h.fact_key.0, h.epoch, h.origin))
+                {
+                    let shared_env = GossipEnvelope::new_fact(
+                        h.fact_key,
+                        h.epoch,
+                        rec.bit_key,
+                        h.origin,
+                        h.scope,
+                        MesiState::Shared,
+                        false,
+                    );
+                    self.agents[ai].insert_slot(
+                        AgentSlot {
+                            env: shared_env,
+                            relay: h.origin,
+                            corroborations: 1,
+                            last_tick: tick_u32,
+                            locally_verified: false,
+                        },
+                        self.cfg.agent_l1_capacity,
+                    );
+                }
+            }
         }
         Ok(out)
+    }
+
+    /// Return the current owner of a live (non-retracted) directory fact, if any.
+    pub fn fact_owner(&self, fact_key: FactKey) -> Option<AgentId> {
+        let line = self.directory.get(fact_key)?;
+        if line.retracted {
+            None
+        } else {
+            Some(line.owner)
+        }
     }
 
     /// Inspect whether `agent` currently holds a live (non-Invalid, non-tombstoned) slot for `fact_key`
