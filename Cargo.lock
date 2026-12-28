@@ -9,7 +9,7 @@ source = "git+https://github.com/gohaisee/sense.git?tag=v1.1.0#201784359d00f5d36
 
 [[package]]
 name = "sense-mesh-bench"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "sense-core",
  "sense-mesh-core",
@@ -17,21 +17,21 @@ dependencies = [
 
 [[package]]
 name = "sense-mesh-capi"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "sense-mesh-core",
 ]
 
 [[package]]
 name = "sense-mesh-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "sense-core",
 ]
 
 [[package]]
 name = "sense-mesh-wasm"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "sense-mesh-core",
 ]

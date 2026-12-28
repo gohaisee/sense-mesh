@@ -784,17 +784,22 @@ fn run_s3_mesh(enable_mesi: bool, enable_trust: bool, byzantine_pct: usize) -> S
             }
         }
 
-        let st = mesh.stats();
         let poisoning_pct =
             (poisoned_healthy_slots as f64) * 100.0 / (total_healthy_slots.max(1) as f64);
         let acc_pct = (q_clean_hit as f64) * 100.0 / (q_total.max(1) as f64);
-        // Eviction efficiency: evicted envelopes / (evicted + remaining poisoned slots)
-        let evict_denom =
-            (st.total_trust_evictions as f64) + (poisoned_healthy_slots as f64);
-        let evict_pct = if total_byz_injected_ticks == 0 || evict_denom <= 0.0 {
+        // Honest flow/flow gate eviction ratio: evicted Byzantine deliveries / total Byzantine deliveries.
+        let (mut byz_accepted, mut byz_evicted) = (0u64, 0u64);
+        for b_offset in 0..n_byz {
+            let attacker = AgentId((n_healthy + b_offset) as u32);
+            let (acc_n, ev_n) = mesh.agent_delivery_counters(attacker);
+            byz_accepted = byz_accepted.saturating_add(acc_n);
+            byz_evicted = byz_evicted.saturating_add(ev_n);
+        }
+        let flow_denom = byz_evicted.saturating_add(byz_accepted);
+        let evict_pct = if total_byz_injected_ticks == 0 || flow_denom == 0 {
             0.0
         } else {
-            ((st.total_trust_evictions as f64) * 100.0 / evict_denom).min(100.0)
+            ((byz_evicted as f64) * 100.0 / (flow_denom as f64)).min(100.0)
         };
 
         acc.poisoning_rate_pct += poisoning_pct;
@@ -1091,14 +1096,16 @@ fn run_snapshot_bench() -> SnapshotBenchMetrics {
     }
 }
 
-struct SoakGcBenchMetrics {
-    ops: usize,
-    payloads_10k: usize,
-    payloads_50k: usize,
-    graph_docs_50k: usize,
-    ram_10k_kb: f64,
-    ram_50k_kb: f64,
+struct SoakPoint {
+    ops: u64,
+    payloads: usize,
+    graph_docs: usize,
+    ram_kb: f64,
     gc_runs: u64,
+}
+
+struct SoakGcBenchMetrics {
+    points: Vec<SoakPoint>,
 }
 
 fn run_soak_gc_bench() -> SoakGcBenchMetrics {
@@ -1124,8 +1131,9 @@ fn run_soak_gc_bench() -> SoakGcBenchMetrics {
         active.push((author, fk, v));
     }
 
-    let (mut p10, mut r10) = (0usize, 0.0f64);
-    for op in 1..=50_000u64 {
+    let checkpoints = [10_000u64, 25_000, 50_000, 100_000];
+    let mut points = Vec::with_capacity(checkpoints.len());
+    for op in 1..=100_000u64 {
         match op % 4 {
             0 => {
                 let idx = (op as usize / 4) % active.len();
@@ -1148,24 +1156,19 @@ fn run_soak_gc_bench() -> SoakGcBenchMetrics {
                 let _ = mesh.inject_byzantine_claim(AgentId(31), fk, Scope::Public, &v, "junk", 1);
             }
         }
-        if op == 10_000 {
+        if checkpoints.contains(&op) {
             let _ = mesh.gc_stale_epochs(0);
             let st = mesh.stats();
-            p10 = st.shared_payloads;
-            r10 = (st.approx_ram_bytes as f64) / 1024.0;
+            points.push(SoakPoint {
+                ops: op,
+                payloads: st.shared_payloads,
+                graph_docs: st.graph_docs,
+                ram_kb: (st.approx_ram_bytes as f64) / 1024.0,
+                gc_runs: st.total_gc_runs,
+            });
         }
     }
-    let _ = mesh.gc_stale_epochs(0);
-    let st = mesh.stats();
-    SoakGcBenchMetrics {
-        ops: 50_000,
-        payloads_10k: p10,
-        payloads_50k: st.shared_payloads,
-        graph_docs_50k: st.graph_docs,
-        ram_10k_kb: r10,
-        ram_50k_kb: (st.approx_ram_bytes as f64) / 1024.0,
-        gc_runs: st.total_gc_runs,
-    }
+    SoakGcBenchMetrics { points }
 }
 
 // ===========================================================================
@@ -1646,21 +1649,30 @@ fn main() {
     println!("| Gossip Envelope Size       | {:<14} B   |", s5.envelope_bytes);
     println!();
 
-    // Soak-GC & SMSH v1 Snapshot Telemetry
+    // Soak-GC & SMSH v2 Snapshot Telemetry
     let soak = run_soak_gc_bench();
-    println!("### Soak-GC Plateau ({} ops: writes, supersedes, retracts, Byzantine floods)", soak.ops);
-    println!("| Metric                     | Value              |");
-    println!("|----------------------------|--------------------|");
-    println!("| Payloads @ 10K ops         | {:<18} |", soak.payloads_10k);
-    println!("| Payloads @ 50K ops         | {:<18} |", soak.payloads_50k);
-    println!("| MicroGraph Docs @ 50K ops  | {:<18} |", soak.graph_docs_50k);
-    println!("| Est. RAM @ 10K ops         | {:<14.1} KB  |", soak.ram_10k_kb);
-    println!("| Est. RAM @ 50K ops         | {:<14.1} KB  |", soak.ram_50k_kb);
-    println!("| Auto+Manual GC Runs        | {:<18} |", soak.gc_runs);
-    println!();
+    println!("### Soak-GC Plateau (100,000 ops: writes, supersedes, retracts, Byzantine floods)");
+    println!("| Checkpoint | Live Payloads | MicroGraph Docs | Est. RAM (KB) | Auto+Manual GC Runs |");
+    println!("|------------|---------------|-----------------|---------------|---------------------|");
+    for p in &soak.points {
+        println!(
+            "| {:>7}K   | {:>13} | {:>15} | {:>13.1} | {:>19} |",
+            p.ops / 1000,
+            p.payloads,
+            p.graph_docs,
+            p.ram_kb,
+            p.gc_runs
+        );
+    }
+    println!(
+        "Note: 256-slot per-agent TombstoneTables fill up by 25K ops; 25K -> 50K -> 100K holds a constant RAM plateau.\n"
+    );
 
     let snap = run_snapshot_bench();
-    println!("### SMSH v1 Binary Snapshot Roundtrip ({} agents, FNV-1a checksummed)", snap.agents);
+    println!(
+        "### SMSH v2 Binary Snapshot Roundtrip ({} agents, FNV-1a checksummed)",
+        snap.agents
+    );
     println!("| Metric                     | Value              |");
     println!("|----------------------------|--------------------|");
     println!("| Snapshot Size              | {:<14.2} KB  |", snap.snapshot_kb);

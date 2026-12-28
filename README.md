@@ -19,7 +19,13 @@ Multi-agent coding swarms and large NPC/simulation worlds hit five recurring mem
 4. **Slander / false-accusation attacks**: Malicious peers forge negative reputation reports to quarantine honest authors.
 5. **Unbounded memory growth at scale**: Duplicating raw text, embeddings, and dead epochs per agent blows past gigabytes in long-running swarms.
 
-`sense-mesh` addresses all five by combining CPU cache coherence (**MESI invalidation**), `sense-core`'s **1.58-bit ternary `BitPointer`** and 2-hop `MicroGraph`, **fail-closed mathematical privacy rings**, a **slander-hardened local online 1.58-bit STE trust filter** (quorum + backfire), **automatic dead-epoch GC**, **checksummed `SMSH v1` binary snapshots**, and a **panic-safe C-ABI** for game engines and non-Rust hosts.
+`sense-mesh` addresses all five by combining CPU cache coherence (**MESI invalidation**), `sense-core`'s **1.58-bit ternary `BitPointer`** and 2-hop `MicroGraph`, **fail-closed mathematical privacy rings**, a **152-trit Online 1.58-bit STE Key-Cluster Head (`16->1` + `16->8->1`) + Analytical Beta Reputation Prior** (with quorum + slander backfire), **automatic dead-epoch GC**, **checksummed `SMSH v2` binary snapshots**, and a **panic-safe C-ABI** for game engines and non-Rust hosts.
+
+---
+
+## Threat Model
+
+`sense-mesh` assumes an authenticated in-process or authenticated transport layer where `sender` identity is provided by the host runtime (no cryptographic signatures fit inside the fixed 40-byte wire envelope). Its Byzantine defense targets **semantic adversaries**: hallucinating LLM agents, faulty tool callers, correlated misinformation campaigns, and forged peer-retraction (slander) floods.
 
 ---
 
@@ -34,13 +40,13 @@ Multi-agent coding swarms and large NPC/simulation worlds hit five recurring mem
           |                               |                          |
           v                               v                          v
 +--------------------+         +--------------------+     +-------------------+
-| ScopePolicy (ACL)  |         | MESI Coherence     |     | Online 1.58-Bit   |
-| - Private (L1 only)|         | - DirectoryPush    |     | STE Trust Filter  |
-| - Group(GroupId)   |         | - GossipRetraction |     | - 16->8->1 trits  |
-| - Public           |         | - OwnerRetraction  |     | - Quorum (K >= 2) |
-| Fail-closed on all |         | - Snoop invalid.   |     | - Slander backfire|
-| read/gossip/2-hop  |         | - Auto dead-epoch  |     | - Causal only,    |
-|                    |         |   GC + SMSH v1     |     |   0 central mod   |
+| ScopePolicy (ACL)  |         | MESI Coherence     |     | Online Trust Gate |
+| - Private (L1 only)|         | - DirectoryPush    |     | - 152-trit 1.58b  |
+| - Group(GroupId)   |         | - GossipRetraction |     |   STE Key-Cluster |
+| - Public           |         | - OwnerRetraction  |     |   (16->1,16->8->1)|
+| Fail-closed on all |         | - Snoop invalid.   |     | - Analytical Beta |
+| read/gossip/2-hop  |         | - Auto dead-epoch  |     |   reputation prior|
+|                    |         |   GC + SMSH v2     |     | - Quorum+Backfire |
 +--------------------+         +--------------------+     +-------------------+
           \                               |                          /
            +------------------------------+-------------------------+
@@ -56,9 +62,9 @@ Payloads are stored once in content-addressed shared storage (except `Scope::Pri
 
 ---
 
-## Headline Benchmark Results (v1.0.0)
+## Headline Benchmark Results (v1.0.1)
 
-Reproducible via `cargo run --release -p sense-mesh-bench` (3 deterministic seeds, 1 CPU, `arm64_neon`). Full tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Reproducible via `cargo run --release -p sense-mesh-bench -- --all` (3 deterministic seeds, 1 CPU, `arm64_neon`). Full tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### S1: Stale Rumor Retraction (1,000 agents, 30% facts retracted)
 
@@ -74,17 +80,19 @@ Reproducible via `cargo run --release -p sense-mesh-bench` (3 deterministic seed
 |---|---:|---:|---:|
 | `SharedFlatStore` | 100.00% | 100.00% | 0 |
 | `NaiveGossip` | 97.45% | 98.89% | 0 |
-| `SenseMesh` | **0.00%** | **100.00%** | **36,468** |
+| `SenseMesh` | **0.00%** | **100.00%** | **38,201** |
 
-### S3a: Byzantine / Hallucinating Agent Attack (1,000 agents, 15% liars)
+### S3a: Byzantine / Hallucinating Agent Attack (1,000 agents, 15% liars, correlated hallucination campaign)
 
-| System | Poisoning % | Healthy Accuracy % | Byzantine Eviction % |
+`Byzantine Eviction %` is measured strictly as flow/flow (`evicted / (evicted + accepted)` Byzantine deliveries across all 18 ticks, including cold-start ticks before initial verification).
+
+| System | Poisoning % | Healthy Accuracy % | Byzantine Eviction % (flow/flow) |
 |---|---:|---:|---:|
 | `SenseMesh (0% liars ref)` | 0.00% | 99.97% | 0.00% |
 | `SharedFlatStore` | 82.42% | 16.67% | 0.00% |
 | `NaiveGossip` | 56.09% | 92.37% | 0.00% |
 | `SenseMeshNoTrust (ablation)` | 56.09% | 92.37% | 0.00% |
-| `SenseMesh (full STE trust)` | **7.72%** | **95.81%** (-4.15 pp) | **96.86%** |
+| `SenseMesh (full STE trust)` | **7.77%** | **95.93%** (-4.04 pp) | **52.74%** |
 
 ### S3b: Slander / False-Accusation Attack (1,000 agents, 15% liars slandering 100% honest authors)
 
@@ -92,26 +100,28 @@ Reproducible via `cargo run --release -p sense-mesh-bench` (3 deterministic seed
 |---|---:|---:|---:|---:|---:|
 | `NaiveGossip` | 0.00% | 99.86% | 32.47% | 0 | 0 |
 | `SenseMeshNoTrust (ablation)` | 0.00% | 99.88% | 33.35% | 0 | 0 |
-| `SenseMesh (Quorum+Backfire)` | **0.00%** | **99.78%** | **0.03%** | **29,466** | **2,089** |
+| `SenseMesh (Quorum+Backfire)` | **0.00%** | **99.82%** | **0.04%** | **6,224** | **1,708** |
 
 ### S4: 10-Agent Coding Swarm (Contract Supersede + 2-Hop Impact)
 
 | System | Stale Reads % | Invalidation (us) | Private Leaks | 2-Hop % |
 |---|---:|---:|---:|---:|
 | `SharedFlatStore` | 0.00% | 0.56 | 27 | 0.0% |
-| `NaiveGossip` | 100.00% | 4.92 | 0 | 100.0% |
-| `SenseMesh` | **0.00%** | **4.79** | **0** | **100.0%** |
+| `NaiveGossip` | 100.00% | 5.15 | 0 | 100.0% |
+| `SenseMesh` | **0.00%** | **7.19** | **0** | **100.0%** |
 
-### S5: 10,000-Agent Scale, Soak-GC Plateau, and `SMSH v1` Snapshot
+### S5: 10,000-Agent Scale, Soak-GC Plateau, and `SMSH v2` Snapshot
+
+S5 parameters: `agent_l1_capacity = 32`, `tombstone_capacity = 64`, `CoherenceMode::GossipRetraction`, `enable_2hop = false`, `eager_local_engine = false`.
 
 | Metric | Value |
 |---|---:|
-| 10,000-Agent Process Peak RSS | **99.94 MB** (55.04 MB est. mesh RAM) |
-| Full 10K-Agent Gossip Tick | 78.77 ms (**7.88 us/agent**) |
-| Query Throughput | **782,631 queries/sec** |
+| 10,000-Agent Process Peak RSS | **99.45 MB** (54.43 MB est. mesh RAM) |
+| Full 10K-Agent Gossip Tick | 75.49 ms (**7.55 us/agent**) |
+| Query Throughput | **726,821 queries/sec** |
 | Wire Envelope Size | **40 bytes** |
-| 50,000-Op Soak-GC Payloads (10K -> 50K ops) | **72 -> 72** (flat plateau, 189 GC runs, 727.7 KB RAM) |
-| `SMSH v1` Snapshot (1,000 agents, FNV-1a) | **3,300 KB**, **4.51 ms** save / **4.64 ms** load+verify |
+| 100,000-Op Soak-GC Plateau (`10K -> 25K -> 50K -> 100K`) | **72 -> 73 -> 72 -> 72** payloads; RAM **378.7 -> 749.0 -> 724.8 -> 670.4 KB** (377 GC runs) |
+| `SMSH v2` Snapshot (1,000 agents, FNV-1a) | **3,265 KB**, **4.42 ms** save / **4.37 ms** load+verify |
 
 ---
 
@@ -122,12 +132,12 @@ Reproducible via `cargo run --release -p sense-mesh-bench` (3 deterministic seed
 ```bash
 cargo test --release --workspace
 cargo run --release --example coding_swarm -p sense-mesh-core
-cargo run --release -p sense-mesh-bench
+cargo run --release -p sense-mesh-bench -- --all
 ```
 
-### 2. Binary Checksummed Snapshots (`SMSH v1`)
+### 2. Binary Checksummed Snapshots (`SMSH v2`)
 
-Snapshots preserve agents, groups, topology, MESI directory, shared payloads, tombstones, live 40-byte L1 slots, and trained 1.58-bit STE trust weights:
+Snapshots preserve agents, groups, topology, MESI directory, shared payloads, tombstones, local refutations, live 40-byte L1 slots, and trained 152-trit 1.58-bit STE trust weights:
 
 ```rust
 use std::path::Path;
@@ -158,19 +168,17 @@ SenseMeshHandle *mesh = sense_mesh_create(
 uint32_t alice = 0, bob = 0;
 sense_mesh_add_agent(mesh, 0, &alice);
 sense_mesh_add_agent(mesh, 0, &bob);
-sense_mesh_build_topology(mesh, 4, 2);
+sense_mesh_connect_peers(mesh, alice, bob);
 
 uint64_t epoch = 0, sent = 0;
 sense_mesh_write(mesh, alice, 42, SENSE_MESH_SCOPE_PUBLIC, 0,
     key_vec, 64, (const uint8_t *)"v2 contract", 11, &epoch);
 sense_mesh_tick_gossip(mesh, &sent);
 
-uint8_t *snap = NULL;
-size_t snap_len = 0;
-if (sense_mesh_save_snapshot(mesh, &snap, &snap_len) == SENSE_MESH_OK) {
-    SenseMeshHandle *reloaded = sense_mesh_load_snapshot(snap, snap_len);
-    sense_mesh_free_bytes(snap, snap_len);
-    sense_mesh_destroy(reloaded);
+uint8_t *payload = NULL;
+size_t payload_len = 0;
+if (sense_mesh_get_payload(mesh, bob, 42, epoch, &payload, &payload_len) == SENSE_MESH_OK) {
+    sense_mesh_free_bytes(payload, payload_len);
 }
 sense_mesh_destroy(mesh);
 ```
@@ -184,11 +192,9 @@ cargo build --release --target wasm32-unknown-unknown -p sense-mesh-wasm && cp t
 python3 -m http.server 8080 --directory demo
 ```
 
-Open `http://127.0.0.1:8080` in your browser to interact with 600 live agents:
-- Inject Public Facts and Faction 0 Secrets (secrets stop cleanly at the faction ring)
-- Toggle **SenseMesh MESI** vs **Naive Gossip** and retract facts live
-- Spawn **15% Byzantine Liars** and watch healthy agents build 1.58-bit STE immune shields
-- Toggle **Slander Attack** and watch honest authors stay at `0` false quarantines while slanderers trigger backfire penalties
+Open `http://127.0.0.1:8080` in your browser to interact with 600 to 1,000 live agents:
+- Switch to **Naive Gossip** -> **Retract Latest Fact** (watch stale spread to 100%), then switch back to **SenseMesh MESI** (watch stale collapse to `0.00%` in 5-8 ticks)
+- Toggle **Byzantine Liars: 15%** and **Slander Attack** while hovering any agent dot to inspect its faction, L1 slot count, and STE shield state
 
 ---
 
@@ -196,16 +202,16 @@ Open `http://127.0.0.1:8080` in your browser to interact with 600 live agents:
 
 - `crates/sense-mesh-core`: Pure-Rust core library (`#![deny(unsafe_code)]`, only `sense-core` v1.1.0 as external dependency).
   - `src/scope.rs`: `Scope`, `AgentId`, `GroupId`, fail-closed `ScopePolicy` and `ScopeAudit`.
-  - `src/gossip.rs`: Exact 40-byte `GossipEnvelope` wire codec (`OwnerRetraction` vs `PeerImmuneRetraction`), 1.58-bit `BitPointer` scoring, deterministic PRNG.
+  - `src/gossip.rs`: Exact 40-byte `GossipEnvelope` wire codec (`OwnerRetraction` vs `PeerImmuneRetraction`), 1.58-bit `BitPointer` scoring, `hash_text_64` SimHash embedder, deterministic PRNG.
   - `src/coherence.rs`: `MesiState`, `FactDirectory` (`DirectoryPush`), `TombstoneTable` (`GossipRetraction`), retracted-line pruning.
-  - `src/trust.rs`: Per-agent two-head online 1.58-bit STE trust classifier, peer quarantine, slander penalty, and verified-origin self-healing.
-  - `src/mesh.rs`: `SenseMesh` orchestrator (`write`, `supersede`, `retract`, `tick_gossip`, `query_agent`, 2-hop recall, quorum slander defense, `gc_stale_epochs`).
-  - `src/snapshot.rs`: `SMSH v1` binary snapshot serializer/deserializer with FNV-1a checksum and OOM guards.
-- `crates/sense-mesh-capi`: Panic-safe C-ABI (`staticlib` + `cdylib`) and `include/sense_mesh.h`.
-- `crates/sense-mesh-bench`: Reproducible benchmark suite (`S1..S5`, `S3b` Slander Attack, `Soak-GC`, `SMSH v1` Snapshot).
+  - `src/trust.rs`: Per-agent 152-trit online 1.58-bit STE key-cluster classifier + analytical Beta reputation prior, peer quarantine, slander penalty, and verified-origin self-healing.
+  - `src/mesh.rs`: `SenseMesh` orchestrator (`write`, `supersede`, `retract`, `tick_gossip`, `query_agent`, `get_payload`, post-ACL 2-hop recall, quorum slander defense, `gc_stale_epochs`).
+  - `src/snapshot.rs`: `SMSH v2` binary snapshot serializer/deserializer with FNV-1a checksum, UTF-8 char-boundary truncation, `local_refuted` persistence, and OOM guards.
+- `crates/sense-mesh-capi`: Panic-safe C-ABI (`staticlib` + `cdylib`, 18 functions) and `include/sense_mesh.h`.
+- `crates/sense-mesh-bench`: Reproducible benchmark suite (`S1..S5`, `S3b` Slander Attack, 100K-op `Soak-GC`, `SMSH v2` Snapshot).
 - `crates/sense-mesh-wasm`: Minimal `wasm32-unknown-unknown` `cdylib` bindings (0 `unsafe` blocks, 0 npm).
-- `demo/index.html`: Standalone HTML5 `<canvas>` 60 FPS swarm visualizer (deployed via GitHub Pages).
-- `examples/coding_swarm.rs`: 10-agent microservice contract invalidation and 2-hop discovery example.
+- `demo/index.html`: Standalone HiDPI HTML5 `<canvas>` 60 FPS swarm visualizer (deployed via GitHub Pages).
+- `examples/coding_swarm.rs`: 10-agent microservice contract invalidation and natural-text query example via `hash_text_64`.
 
 ---
 
