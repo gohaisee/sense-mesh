@@ -138,7 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .filter(|&&(_, id)| {
             mesh.agent_has_live_fact(id, k_contract)
-                .is_some_and(|(ep, _)| ep < 2)
+                .is_some_and(|(ep, _)| ep < sup.epoch)
         })
         .count();
     println!("Stale contract reads immediately after supersede: {stale_before_gossip}");

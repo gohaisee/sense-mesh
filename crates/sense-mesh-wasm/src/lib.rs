@@ -20,7 +20,7 @@ struct DemoWorld {
     n_groups: usize,
     mesi_enabled: bool,
     trust_enabled: bool,
-    latest_public_key: Option<(FactKey, AgentId, [f32; KEY_DIM])>,
+    latest_public_key: Option<(FactKey, u64, AgentId, [f32; KEY_DIM])>,
     retracted_keys: HashSet<FactKey>,
     retracted_facts: Vec<(FactKey, AgentId, Scope)>,
     group0_secret_key: Option<FactKey>,
@@ -120,10 +120,11 @@ impl DemoWorld {
                 break;
             }
         }
-        let _ = self
+        let ep = self
             .mesh
-            .write(origin, fk, Scope::Public, &vec, format!("Public fact #{seq}"));
-        self.latest_public_key = Some((fk, origin, vec));
+            .write(origin, fk, Scope::Public, &vec, format!("Public fact #{seq}"))
+            .map_or(1, |r| r.epoch);
+        self.latest_public_key = Some((fk, ep, origin, vec));
         self.refresh_snapshot();
         seq as u32
     }
@@ -148,7 +149,7 @@ impl DemoWorld {
     }
 
     fn retract_latest(&mut self) -> u32 {
-        let Some((fk, origin, _)) = self.latest_public_key.take() else {
+        let Some((fk, _ep, origin, _)) = self.latest_public_key.take() else {
             return 0;
         };
         let _ = self.mesh.retract(origin, fk);
@@ -210,12 +211,13 @@ impl DemoWorld {
                 );
                 // Slander Attack mode: Byzantine agents simultaneously forge retractions against honest authors
                 if self.slander_active
-                    && let Some((honest_fk, honest_orig, ref honest_vec)) = self.latest_public_key
+                    && let Some((honest_fk, honest_ep, honest_orig, ref honest_vec)) =
+                        self.latest_public_key
                 {
                     let _ = self.mesh.inject_slander_retraction(
                         attacker,
                         honest_fk,
-                        1,
+                        honest_ep,
                         honest_orig,
                         Scope::Public,
                         honest_vec,
@@ -280,7 +282,7 @@ impl DemoWorld {
                     .is_some_and(|fk| self.mesh.agent_has_live_fact(aid, fk).is_some());
                 let has_live_pub = self
                     .latest_public_key
-                    .is_some_and(|(fk, _, _)| self.mesh.agent_has_live_fact(aid, fk).is_some());
+                    .is_some_and(|(fk, _, _, _)| self.mesh.agent_has_live_fact(aid, fk).is_some());
 
                 if has_group_secret && group != 0 {
                     privacy_leaks = privacy_leaks.saturating_add(1);
@@ -376,7 +378,7 @@ impl DemoWorld {
         self.metrics[8] = st.total_envelopes_sent as u32;
         self.metrics[9] = st.quarantined_peer_links as u32;
         let mut false_quarantines = 0u32;
-        if let Some((_, honest_orig, _)) = self.latest_public_key {
+        if let Some((_, _, honest_orig, _)) = self.latest_public_key {
             let q_thresh = self.mesh.config().trust.quarantine_peer_thresh;
             for i in 0..self.n_agents {
                 let obs = AgentId(i as u32);

@@ -1,5 +1,5 @@
 /*
- * sense-mesh C-ABI header (v1.0.1)
+ * sense-mesh C-ABI header (v1.1.0)
  * License: MIT
  *
  * Embeds coherent 1.58-bit swarm memory into Unity (C# P/Invoke), Unreal (C++),
@@ -157,7 +157,7 @@ int32_t sense_mesh_gc(
     uint64_t *out_payloads_removed
 );
 
-/* Binary SMSH v1 Snapshot & Telemetry */
+/* Binary SMSH v3 Snapshot & Telemetry */
 int32_t sense_mesh_save_snapshot(
     const SenseMeshHandle *handle,
     uint8_t **out_buf_ptr,
