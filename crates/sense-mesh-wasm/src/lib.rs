@@ -22,6 +22,7 @@ struct DemoWorld {
     trust_enabled: bool,
     latest_public_key: Option<(FactKey, AgentId, [f32; KEY_DIM])>,
     retracted_keys: HashSet<FactKey>,
+    retracted_facts: Vec<(FactKey, AgentId, Scope)>,
     group0_secret_key: Option<FactKey>,
     byzantine_agents: HashSet<AgentId>,
     slander_active: bool,
@@ -30,6 +31,7 @@ struct DemoWorld {
     fact_seq: u64,
     // Visual snapshots refreshed on every `mesh_step()`
     agent_states: Vec<u32>,
+    agent_l1_counts: Vec<u16>,
     edges: Vec<(u32, u32)>,
     metrics: [u32; 16],
 }
@@ -73,6 +75,7 @@ impl DemoWorld {
             trust_enabled: true,
             latest_public_key: None,
             retracted_keys: HashSet::new(),
+            retracted_facts: Vec::new(),
             group0_secret_key: None,
             byzantine_agents: HashSet::new(),
             slander_active: false,
@@ -80,6 +83,7 @@ impl DemoWorld {
             poison_center,
             fact_seq: 1,
             agent_states: vec![0u32; n_agents],
+            agent_l1_counts: vec![0u16; n_agents],
             edges: Vec::with_capacity(64),
             metrics: [0u32; 16],
         };
@@ -88,9 +92,17 @@ impl DemoWorld {
     }
 
     fn set_modes(&mut self, mesi: bool, trust: bool) {
+        let was_mesi = self.mesi_enabled;
         self.mesi_enabled = mesi;
         self.trust_enabled = trust;
         self.mesh.set_runtime_modes(mesi, trust);
+        // Switching back from Naive Gossip to SenseMesh MESI replays retractions for all
+        // previously retracted facts so stale orange swarms collapse to 0% within a few ticks.
+        if !was_mesi && mesi {
+            for &(fk, origin, _scope) in &self.retracted_facts {
+                let _ = self.mesh.retract(origin, fk);
+            }
+        }
         self.refresh_snapshot();
     }
 
@@ -141,6 +153,7 @@ impl DemoWorld {
         };
         let _ = self.mesh.retract(origin, fk);
         self.retracted_keys.insert(fk);
+        self.retracted_facts.push((fk, origin, Scope::Public));
         self.refresh_snapshot();
         1
     }
@@ -149,8 +162,12 @@ impl DemoWorld {
         let pct_clamped = pct.min(40) as usize;
         let target = (self.n_agents * pct_clamped) / 100;
         self.byzantine_agents.clear();
-        for i in (self.n_agents.saturating_sub(target))..self.n_agents {
-            self.byzantine_agents.insert(AgentId(i as u32));
+        if target == 0 {
+            self.slander_active = false;
+        } else {
+            for i in (self.n_agents.saturating_sub(target))..self.n_agents {
+                self.byzantine_agents.insert(AgentId(i as u32));
+            }
         }
         self.refresh_snapshot();
         self.byzantine_agents.len() as u32
@@ -243,6 +260,8 @@ impl DemoWorld {
             let aid = AgentId(i as u32);
             let group = (i % self.n_groups) as u32;
             let is_byz = self.byzantine_agents.contains(&aid);
+            let live_slots = self.mesh.agent_live_slots(aid);
+            self.agent_l1_counts[i] = live_slots.len().min(u16::MAX as usize) as u16;
 
             let mut kind: u32 = 0;
             if is_byz {
@@ -253,9 +272,7 @@ impl DemoWorld {
                     .retracted_keys
                     .iter()
                     .any(|&fk| self.mesh.agent_has_live_fact(aid, fk).is_some());
-                let has_poison = self
-                    .mesh
-                    .agent_live_slots(aid)
+                let has_poison = live_slots
                     .iter()
                     .any(|(fk, _, _, _)| self.poison_keys.contains(fk));
                 let has_group_secret = self
@@ -335,11 +352,16 @@ impl DemoWorld {
         let stale_bps = (u64::from(stale_agents) * 10_000)
             .checked_div(u64::from(healthy_total))
             .unwrap_or(0) as u32;
-        let evict_denom = st
-            .total_trust_evictions
-            .saturating_add(u64::from(poisoned_healthy));
-        let byz_blocked_bps = (st.total_trust_evictions * 10_000)
-            .checked_div(evict_denom)
+        // Honest flow/flow Byzantine gate eviction ratio: evicted / (evicted + accepted) deliveries.
+        let (mut byz_accepted, mut byz_evicted) = (0u64, 0u64);
+        for &byz_id in &self.byzantine_agents {
+            let (acc_n, ev_n) = self.mesh.agent_delivery_counters(byz_id);
+            byz_accepted = byz_accepted.saturating_add(acc_n);
+            byz_evicted = byz_evicted.saturating_add(ev_n);
+        }
+        let flow_denom = byz_evicted.saturating_add(byz_accepted);
+        let byz_blocked_bps = (byz_evicted.saturating_mul(10_000))
+            .checked_div(flow_denom)
             .unwrap_or(0)
             .min(10_000) as u32;
 
@@ -476,6 +498,20 @@ mod wasm_exports {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "C" fn mesh_get_agent_l1_count(idx: u32) -> u32 {
+        if let Ok(guard) = WORLD.lock()
+            && let Some(world) = guard.as_ref()
+        {
+            return world
+                .agent_l1_counts
+                .get(idx as usize)
+                .copied()
+                .map_or(0, u32::from);
+        }
+        0
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn mesh_get_metric(idx: u32) -> u32 {
         if let Ok(guard) = WORLD.lock()
             && let Some(world) = guard.as_ref()
@@ -517,9 +553,10 @@ mod wasm_exports {
 }
 
 pub use wasm_exports::{
-    mesh_get_agent_state, mesh_get_edge, mesh_get_edge_count, mesh_get_edge_kind, mesh_get_metric,
-    mesh_init, mesh_inject_group_secret, mesh_inject_public_fact, mesh_retract_latest,
-    mesh_set_mode, mesh_spawn_byzantine, mesh_step, mesh_toggle_slander,
+    mesh_get_agent_l1_count, mesh_get_agent_state, mesh_get_edge, mesh_get_edge_count,
+    mesh_get_edge_kind, mesh_get_metric, mesh_init, mesh_inject_group_secret,
+    mesh_inject_public_fact, mesh_retract_latest, mesh_set_mode, mesh_spawn_byzantine, mesh_step,
+    mesh_toggle_slander,
 };
 
 #[cfg(test)]

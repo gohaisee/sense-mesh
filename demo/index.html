@@ -126,6 +126,31 @@
     max-width: 1120px;
     width: 100%;
   }
+  .guide {
+    max-width: 1120px;
+    width: 100%;
+    margin-bottom: 8px;
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: #101722;
+    border: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .guide strong { color: var(--cyan); }
+  #tooltip {
+    position: fixed;
+    display: none;
+    pointer-events: none;
+    background: rgba(12, 17, 25, 0.94);
+    border: 1px solid var(--cyan);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 11px;
+    color: var(--text);
+    z-index: 20;
+    white-space: nowrap;
+  }
 </style>
 </head>
 <body>
@@ -154,7 +179,7 @@
   <button class="primary" id="btn-pub">Inject Public Fact</button>
   <button class="gold" id="btn-grp">Inject Faction 0 Secret</button>
   <button class="danger" id="btn-ret">Retract Latest Fact</button>
-  <button class="purple" id="btn-byz">Spawn 15% Byzantine Liars</button>
+  <button class="purple" id="btn-byz">Byzantine Liars: OFF</button>
   <button class="danger" id="btn-slander">Slander Attack: OFF</button>
   <div class="sep"></div>
   <button class="active" id="btn-mesi">Mode: SenseMesh MESI</button>
@@ -166,7 +191,9 @@
 
 <main>
   <div id="banner"></div>
+  <div class="guide"><strong>Try:</strong> 1) Switch to Naive Gossip -> Retract Latest Fact (watch stale spread) -> 2) Switch back to SenseMesh MESI (watch stale collapse to 0%) -> 3) Toggle Byzantine Liars + Slander Attack</div>
   <canvas id="world" width="1120" height="540"></canvas>
+  <div id="tooltip"></div>
   <div class="legend">
     <span><i class="dot" style="background:#38bdf8"></i>Live Public Fact</span>
     <span><i class="dot" style="background:#facc15"></i>Faction 0 Group Secret (isolated)</span>
@@ -180,27 +207,42 @@
 <script>
 (async function() {
   const FACTION_COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6", "#14b8a6"];
+  const STATE_LABELS = ["Idle", "Public Fact", "Stale Rumor", "Faction 0 Secret", "Poisoned", "Byzantine Liar"];
+  const LOGICAL_W = 1120;
+  const LOGICAL_H = 540;
   const canvas = document.getElementById("world");
   const ctx = canvas.getContext("2d");
   const statusEl = document.getElementById("status");
   const bannerEl = document.getElementById("banner");
+  const tooltipEl = document.getElementById("tooltip");
+
+  function setupHiDpiCanvas() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    canvas.width = Math.round(LOGICAL_W * dpr);
+    canvas.height = Math.round(LOGICAL_H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  setupHiDpiCanvas();
+  window.addEventListener("resize", setupHiDpiCanvas);
 
   let wasm = null;
   let agentCount = 600;
   let groupCount = 6;
   let mesiOn = true;
   let trustOn = true;
+  let byzOn = false;
   let slanderOn = false;
   let positions = [];
   let frameCounter = 0;
   let lastTickUs = 0;
+  let hoveredIdx = -1;
 
   function computeLayout(n, groups) {
     const pts = new Array(n);
-    const cx = canvas.width / 2;
-    const cy = canvas.height / 2;
-    const ringR = Math.min(canvas.width, canvas.height) * 0.34;
-    const clusterR = Math.min(canvas.width, canvas.height) * 0.145;
+    const cx = LOGICAL_W / 2;
+    const cy = LOGICAL_H / 2;
+    const ringR = Math.min(LOGICAL_W, LOGICAL_H) * 0.34;
+    const clusterR = Math.min(LOGICAL_W, LOGICAL_H) * 0.145;
     let seed = 1337;
     function rand() {
       seed = (seed * 1664525 + 1013904223) >>> 0;
@@ -245,7 +287,10 @@
   function resetWorld(n) {
     if (!wasm) return;
     agentCount = n;
+    byzOn = false;
     slanderOn = false;
+    hoveredIdx = -1;
+    tooltipEl.style.display = "none";
     positions = computeLayout(agentCount, groupCount);
     wasm.mesh_init(agentCount, groupCount, 2026);
     wasm.mesh_set_mode(mesiOn ? 1 : 0, trustOn ? 1 : 0);
@@ -261,6 +306,10 @@
     tBtn.textContent = trustOn ? "1.58-Bit STE Trust: ON" : "1.58-Bit STE Trust: OFF";
     tBtn.className = trustOn ? "active" : "inactive";
 
+    const bBtn = document.getElementById("btn-byz");
+    bBtn.textContent = byzOn ? "Byzantine Liars: 15%" : "Byzantine Liars: OFF";
+    bBtn.className = byzOn ? "inactive" : "purple";
+
     const sBtn = document.getElementById("btn-slander");
     sBtn.textContent = slanderOn ? "Slander Attack: ACTIVE" : "Slander Attack: OFF";
     sBtn.className = slanderOn ? "inactive" : "danger";
@@ -269,12 +318,56 @@
   document.getElementById("btn-pub").onclick = () => { if (wasm) wasm.mesh_inject_public_fact(); };
   document.getElementById("btn-grp").onclick = () => { if (wasm) wasm.mesh_inject_group_secret(0); };
   document.getElementById("btn-ret").onclick = () => { if (wasm) wasm.mesh_retract_latest(); };
-  document.getElementById("btn-byz").onclick = () => { if (wasm) wasm.mesh_spawn_byzantine(15); };
+  document.getElementById("btn-byz").onclick = () => {
+    byzOn = !byzOn;
+    if (!byzOn) slanderOn = false;
+    if (wasm) wasm.mesh_spawn_byzantine(byzOn ? 15 : 0);
+    updateModeButtons();
+  };
   document.getElementById("btn-slander").onclick = () => {
     slanderOn = !slanderOn;
+    if (slanderOn) byzOn = true;
     if (wasm) wasm.mesh_toggle_slander(slanderOn ? 1 : 0);
     updateModeButtons();
   };
+
+  canvas.addEventListener("mousemove", (ev) => {
+    if (!wasm || positions.length === 0) return;
+    const rect = canvas.getBoundingClientRect();
+    const mx = (ev.clientX - rect.left) * (LOGICAL_W / rect.width);
+    const my = (ev.clientY - rect.top) * (LOGICAL_H / rect.height);
+    let best = -1;
+    let bestD2 = 100;
+    for (let i = 0; i < positions.length; i++) {
+      const dx = positions[i].x - mx;
+      const dy = positions[i].y - my;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        best = i;
+      }
+    }
+    hoveredIdx = best;
+    if (best >= 0) {
+      const st = wasm.mesh_get_agent_state(best);
+      const g = st & 0x0F;
+      const kind = (st >>> 4) & 0x0F;
+      const shield = (st >>> 8) & 0xFF;
+      const l1 = wasm.mesh_get_agent_l1_count ? wasm.mesh_get_agent_l1_count(best) : 0;
+      const label = STATE_LABELS[kind] || "Idle";
+      const shieldTxt = shield > 0 ? "STE Shield ON" : "Shield Idle";
+      tooltipEl.textContent = "Agent #" + best + " | Faction " + g + " | L1 slots: " + l1 + " | " + label + " | " + shieldTxt;
+      tooltipEl.style.left = (ev.clientX + 14) + "px";
+      tooltipEl.style.top = (ev.clientY + 14) + "px";
+      tooltipEl.style.display = "block";
+    } else {
+      tooltipEl.style.display = "none";
+    }
+  });
+  canvas.addEventListener("mouseleave", () => {
+    hoveredIdx = -1;
+    tooltipEl.style.display = "none";
+  });
   document.getElementById("btn-mesi").onclick = () => {
     mesiOn = !mesiOn;
     if (wasm) wasm.mesh_set_mode(mesiOn ? 1 : 0, trustOn ? 1 : 0);
@@ -297,13 +390,13 @@
     }
 
     ctx.fillStyle = "#080b10";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
 
     // Draw faction boundary rings
-    const cx = canvas.width / 2;
-    const cy = canvas.height / 2;
-    const ringR = Math.min(canvas.width, canvas.height) * 0.34;
-    const clusterR = Math.min(canvas.width, canvas.height) * 0.16;
+    const cx = LOGICAL_W / 2;
+    const cy = LOGICAL_H / 2;
+    const ringR = Math.min(LOGICAL_W, LOGICAL_H) * 0.34;
+    const clusterR = Math.min(LOGICAL_W, LOGICAL_H) * 0.16;
     for (let g = 0; g < groupCount; g++) {
       const a = (g / groupCount) * Math.PI * 2 - Math.PI / 2;
       const gx = cx + Math.cos(a) * ringR;
@@ -367,6 +460,13 @@
         ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
         ctx.fillStyle = color;
         ctx.fill();
+        if (i === hoveredIdx) {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, radius + 4.5, 0, Math.PI * 2);
+          ctx.strokeStyle = "#f8fafc";
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
       }
 
       // Update live telemetry counters
