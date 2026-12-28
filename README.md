@@ -29,11 +29,11 @@ Run `sense-mesh mcp --agent gateway --group platform` over stdio in Claude Code,
 | `mesh_get` (alias `mesh_query`) | Hybrid **RU+EN BM25 + 1.58-bit SIMD** search under fail-closed ACL. Automatically records `(agent, fact_key, epoch)` read receipts. |
 | `mesh_changed` | Returns every fact this agent previously read that was **superseded**, **retracted**, **scope-revoked**, or whose **bound file changed on disk**. |
 | `mesh_verify` | Report causal verification (`is_valid: true/false`, optional test/check `evidence`) to feed peer reputation and quarantine faulty/hallucinating agents. |
-| `mesh_retract` / `mesh_stats` | Retract owned facts with MESI invalidation; inspect live contracts, invalidations, and RAM usage. |
+| `mesh_transfer` / `mesh_retract` / `mesh_stats` | Transfer contract ownership between agents; retract owned facts with MESI invalidation; inspect live contracts, invalidations, and RAM usage. |
 
 ### Catch Stale Reads Before Editing Code (`PreToolUse` Hook)
 
-Add a fast (< 5 ms, fail-open `{}`) hook before file edits so an agent gets warned **before** writing code against a stale contract:
+Add a fast (< 5 ms, fail-open `{}`) hook before file edits (auto-detects both Claude Code `tool_input` and Antigravity `toolCall` payloads, or pass `--format claude|antigravity`) so an agent gets warned **before** writing code against a stale contract:
 
 ```json
 {
