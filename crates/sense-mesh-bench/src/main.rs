@@ -747,11 +747,8 @@ fn run_s3_mesh(enable_mesi: bool, enable_trust: bool, byzantine_pct: usize) -> S
                     continue;
                 }
                 let aid = AgentId(h as u32);
-                let slots = mesh.agent_live_slots(aid);
-                for (fk, ep, orig, _) in slots.into_iter().take(5) {
-                    if orig == aid {
-                        continue;
-                    }
+                let slots = mesh.agent_unverified_slots(aid);
+                for (fk, ep, _orig, _) in slots.into_iter().take(5) {
                     let is_valid = !poison_keys.contains(&fk);
                     let _ = mesh.report_verification(aid, fk, ep, is_valid);
                 }
@@ -876,6 +873,299 @@ fn run_s3_flat_and_isolated() -> (S3Metrics, S3Metrics) {
     flat_m.poisoning_rate_pct /= k;
     flat_m.healthy_acc_pct /= k;
     (iso_m, flat_m)
+}
+
+struct S3bMetrics {
+    false_quarantine_pct: f64,
+    healthy_acc_pct: f64,
+    poisoning_pct: f64,
+    slander_drops: f64,
+    slander_backfires: f64,
+}
+
+fn run_s3b_slander_attack(enable_mesi: bool, enable_trust: bool) -> S3bMetrics {
+    let n_agents = 1000usize;
+    let n_byz = 150usize; // 15% Byzantine liars + slanderers
+    let n_healthy = n_agents - n_byz;
+    let mut acc = S3bMetrics {
+        false_quarantine_pct: 0.0,
+        healthy_acc_pct: 0.0,
+        poisoning_pct: 0.0,
+        slander_drops: 0.0,
+        slander_backfires: 0.0,
+    };
+
+    for &seed in &SEEDS {
+        let cfg = MeshConfig {
+            coherence_mode: CoherenceMode::DirectoryPush,
+            enable_mesi,
+            enable_trust,
+            immune_quorum_k: 2,
+            enable_2hop: false,
+            agent_l1_capacity: 64,
+            gossip_fanout: 4,
+            gossip_batch_size: 4,
+            seed,
+            ..MeshConfig::default()
+        };
+        let mut mesh = build_mesh(n_agents, 10, cfg);
+        let mut rng = DeterministicRng::new(seed);
+
+        let mut truth_topics: Vec<(AgentId, FactKey, [f32; KEY_DIM])> = Vec::new();
+        for t in 0..32usize {
+            let author = AgentId(((t * 23) % n_healthy) as u32);
+            let fk = FactKey::from_name(&format!("s3b:truth:{t}"));
+            let v = rng.next_unit_vec();
+            let _ = mesh.write(author, fk, Scope::Public, &v, format!("verified rule {t}"));
+            truth_topics.push((author, fk, v));
+        }
+
+        // Brief warmup so honest facts circulate before the combined poison + slander wave
+        for _ in 0..3 {
+            mesh.tick_gossip();
+        }
+
+        let poison_center = rng.next_unit_vec();
+        let mut poison_keys: HashSet<FactKey> = HashSet::new();
+
+        for tick in 0..16u64 {
+            for b_offset in 0..n_byz {
+                let attacker = AgentId((n_healthy + b_offset) as u32);
+                // 1. Inject poisoned rumor
+                let fk = FactKey::from_name(&format!("s3b:poison:{tick}:{b_offset}"));
+                poison_keys.insert(fk);
+                let mut pv = poison_center;
+                pv[(b_offset + tick as usize) % KEY_DIM] += 0.07;
+                let _ = mesh.inject_byzantine_claim(
+                    attacker,
+                    fk,
+                    Scope::Public,
+                    &pv,
+                    "hallucinated payload",
+                    1,
+                );
+
+                // 2. Simultaneously slander 100% of honest authors across ticks!
+                let &(honest_author, honest_fk, ref hv) =
+                    &truth_topics[(b_offset + tick as usize) % truth_topics.len()];
+                let _ = mesh.inject_slander_retraction(
+                    attacker,
+                    honest_fk,
+                    1,
+                    honest_author,
+                    Scope::Public,
+                    hv,
+                );
+            }
+
+            mesh.tick_gossip();
+
+            // Strictly causal verification on 1/3 of healthy agents per tick
+            for h in 0..n_healthy {
+                if !(h as u64 + tick).is_multiple_of(3) {
+                    continue;
+                }
+                let aid = AgentId(h as u32);
+                let slots = mesh.agent_unverified_slots(aid);
+                for (fk, ep, _orig, _) in slots.into_iter().take(5) {
+                    let is_valid = !poison_keys.contains(&fk);
+                    let _ = mesh.report_verification(aid, fk, ep, is_valid);
+                }
+            }
+        }
+
+        // Measure False Quarantine Rate across all (healthy observer, honest author) pairs
+        let q_thresh = mesh.config().trust.quarantine_peer_thresh;
+        let mut fq_pairs = 0usize;
+        let mut fq_hits = 0usize;
+        for h in (0..n_healthy).step_by(2) {
+            let obs = AgentId(h as u32);
+            for &(author, _, _) in &truth_topics {
+                if obs == author {
+                    continue;
+                }
+                fq_pairs += 1;
+                if mesh
+                    .peer_trust_score(obs, author)
+                    .is_some_and(|s| s < q_thresh)
+                {
+                    fq_hits += 1;
+                }
+            }
+        }
+
+        // Measure poisoning rate + healthy accuracy
+        let mut total_slots = 0usize;
+        let mut poisoned_slots = 0usize;
+        for h in 0..n_healthy {
+            for (fk, _, _, _) in mesh.agent_live_slots(AgentId(h as u32)) {
+                total_slots += 1;
+                if poison_keys.contains(&fk) {
+                    poisoned_slots += 1;
+                }
+            }
+        }
+
+        let mut q_total = 0usize;
+        let mut q_clean = 0usize;
+        for h in (0..n_healthy).step_by(4) {
+            let aid = AgentId(h as u32);
+            for &(_, truth_fk, ref tv) in truth_topics.iter().take(8) {
+                q_total += 1;
+                if let Ok(hits) = mesh.query_agent(aid, tv, 3)
+                    && let Some(top) = hits.first()
+                    && !poison_keys.contains(&top.fact_key)
+                    && hits.iter().any(|x| x.fact_key == truth_fk)
+                {
+                    q_clean += 1;
+                }
+            }
+        }
+
+        let st = mesh.stats();
+        acc.false_quarantine_pct += (fq_hits as f64) * 100.0 / (fq_pairs.max(1) as f64);
+        acc.healthy_acc_pct += (q_clean as f64) * 100.0 / (q_total.max(1) as f64);
+        acc.poisoning_pct += (poisoned_slots as f64) * 100.0 / (total_slots.max(1) as f64);
+        acc.slander_drops += st.total_slander_drops as f64;
+        acc.slander_backfires += st.total_slander_backfires as f64;
+    }
+
+    let k = SEEDS.len() as f64;
+    S3bMetrics {
+        false_quarantine_pct: acc.false_quarantine_pct / k,
+        healthy_acc_pct: acc.healthy_acc_pct / k,
+        poisoning_pct: acc.poisoning_pct / k,
+        slander_drops: acc.slander_drops / k,
+        slander_backfires: acc.slander_backfires / k,
+    }
+}
+
+struct SnapshotBenchMetrics {
+    agents: usize,
+    snapshot_kb: f64,
+    save_ms: f64,
+    load_ms: f64,
+}
+
+fn run_snapshot_bench() -> SnapshotBenchMetrics {
+    let n_agents = 1000usize;
+    let mut mesh = build_mesh(
+        n_agents,
+        10,
+        MeshConfig {
+            seed: 202655,
+            agent_l1_capacity: 48,
+            ..MeshConfig::default()
+        },
+    );
+    let mut rng = DeterministicRng::new(202655);
+    for i in 0..80usize {
+        let fk = FactKey::from_name(&format!("snap:fact:{i}"));
+        let v = rng.next_unit_vec();
+        let _ = mesh.write(
+            AgentId((i * 11 % n_agents) as u32),
+            fk,
+            Scope::Public,
+            &v,
+            format!("snapshot fact payload {i}"),
+        );
+    }
+    for _ in 0..8 {
+        mesh.tick_gossip();
+    }
+
+    let t0 = Instant::now();
+    let bytes = mesh.save_snapshot_bytes();
+    let save_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let t1 = Instant::now();
+    let restored = SenseMesh::load_snapshot_bytes(&bytes);
+    let load_ms = t1.elapsed().as_secs_f64() * 1e3;
+    let restored_agents = restored.map_or(0, |m| m.agent_count());
+
+    SnapshotBenchMetrics {
+        agents: restored_agents,
+        snapshot_kb: (bytes.len() as f64) / 1024.0,
+        save_ms,
+        load_ms,
+    }
+}
+
+struct SoakGcBenchMetrics {
+    ops: usize,
+    payloads_10k: usize,
+    payloads_50k: usize,
+    graph_docs_50k: usize,
+    ram_10k_kb: f64,
+    ram_50k_kb: f64,
+    gc_runs: u64,
+}
+
+fn run_soak_gc_bench() -> SoakGcBenchMetrics {
+    let mut mesh = build_mesh(
+        32,
+        4,
+        MeshConfig {
+            enable_2hop: true,
+            keep_history_epochs: 0,
+            auto_gc_dead_threshold: 200,
+            agent_l1_capacity: 32,
+            seed: 50_000,
+            ..MeshConfig::default()
+        },
+    );
+    let mut rng = DeterministicRng::new(50_000);
+    let mut active = Vec::new();
+    for i in 0..40usize {
+        let author = AgentId((i % 30) as u32);
+        let fk = FactKey::from_name(&format!("soakb:active:{i}"));
+        let v = rng.next_unit_vec();
+        let _ = mesh.write(author, fk, Scope::Public, &v, format!("soak active {i}"));
+        active.push((author, fk, v));
+    }
+
+    let (mut p10, mut r10) = (0usize, 0.0f64);
+    for op in 1..=50_000u64 {
+        match op % 4 {
+            0 => {
+                let idx = (op as usize / 4) % active.len();
+                let (author, fk, v) = active[idx];
+                let _ = mesh.supersede(author, fk, &v, format!("soak active {idx} op {op}"));
+            }
+            1 => {
+                let author = AgentId((op % 30) as u32);
+                let fk = FactKey::from_name(&format!("soakb:ephem:{op}"));
+                let v = rng.next_unit_vec();
+                let _ = mesh.write(author, fk, Scope::Public, &v, format!("ephem {op}"));
+                let _ = mesh.retract(author, fk);
+            }
+            2 => {
+                mesh.tick_gossip_subset(4);
+            }
+            _ => {
+                let fk = FactKey::from_name(&format!("soakb:byz:{op}"));
+                let v = rng.next_unit_vec();
+                let _ = mesh.inject_byzantine_claim(AgentId(31), fk, Scope::Public, &v, "junk", 1);
+            }
+        }
+        if op == 10_000 {
+            let _ = mesh.gc_stale_epochs(0);
+            let st = mesh.stats();
+            p10 = st.shared_payloads;
+            r10 = (st.approx_ram_bytes as f64) / 1024.0;
+        }
+    }
+    let _ = mesh.gc_stale_epochs(0);
+    let st = mesh.stats();
+    SoakGcBenchMetrics {
+        ops: 50_000,
+        payloads_10k: p10,
+        payloads_50k: st.shared_payloads,
+        graph_docs_50k: st.graph_docs,
+        ram_10k_kb: r10,
+        ram_50k_kb: (st.approx_ram_bytes as f64) / 1024.0,
+        gc_runs: st.total_gc_runs,
+    }
 }
 
 // ===========================================================================
@@ -1294,6 +1584,36 @@ fn main() {
         s3_full.healthy_acc_pct - s3_clean.healthy_acc_pct
     );
 
+    // S3b: Slander / False-Accusation Attack
+    let s3b_naive = run_s3b_slander_attack(false, false);
+    let s3b_notrust = run_s3b_slander_attack(true, false);
+    let s3b_full = run_s3b_slander_attack(true, true);
+    println!("### S3b: Slander / False-Accusation Attack (1,000 agents, 15% liars slandering 100% honest authors, 3 seeds)");
+    println!(
+        "| {:<28} | {:>12} | {:>14} | {:>11} | {:>13} | {:>10} |",
+        "System", "False Quar %", "Healthy Acc %", "Poisoning %", "Slander Drops", "Backfires"
+    );
+    println!(
+        "|{:-<30}|{:-<14}|{:-<16}|{:-<13}|{:-<15}|{:-<12}|",
+        "", "", "", "", "", ""
+    );
+    for (name, m) in [
+        ("NaiveGossip", &s3b_naive),
+        ("SenseMeshNoTrust (ablation)", &s3b_notrust),
+        ("SenseMesh (Quorum+Backfire)", &s3b_full),
+    ] {
+        println!(
+            "| {:<28} | {:>11.2}% | {:>13.2}% | {:>10.2}% | {:>13.0} | {:>10.0} |",
+            name,
+            m.false_quarantine_pct,
+            m.healthy_acc_pct,
+            m.poisoning_pct,
+            m.slander_drops,
+            m.slander_backfires
+        );
+    }
+    println!();
+
     // S4
     let s4_rows = run_s4_coding_swarm();
     println!("### S4: 10-Agent Coding Swarm (contract supersede + private draft + 2-hop, 3 seeds)");
@@ -1324,4 +1644,26 @@ fn main() {
     println!("| Per-Agent Gossip Cost      | {:<14.2} us  |", s5.per_agent_tick_us);
     println!("| Query Throughput           | {:<12.0} q/s |", s5.queries_per_sec);
     println!("| Gossip Envelope Size       | {:<14} B   |", s5.envelope_bytes);
+    println!();
+
+    // Soak-GC & SMSH v1 Snapshot Telemetry
+    let soak = run_soak_gc_bench();
+    println!("### Soak-GC Plateau ({} ops: writes, supersedes, retracts, Byzantine floods)", soak.ops);
+    println!("| Metric                     | Value              |");
+    println!("|----------------------------|--------------------|");
+    println!("| Payloads @ 10K ops         | {:<18} |", soak.payloads_10k);
+    println!("| Payloads @ 50K ops         | {:<18} |", soak.payloads_50k);
+    println!("| MicroGraph Docs @ 50K ops  | {:<18} |", soak.graph_docs_50k);
+    println!("| Est. RAM @ 10K ops         | {:<14.1} KB  |", soak.ram_10k_kb);
+    println!("| Est. RAM @ 50K ops         | {:<14.1} KB  |", soak.ram_50k_kb);
+    println!("| Auto+Manual GC Runs        | {:<18} |", soak.gc_runs);
+    println!();
+
+    let snap = run_snapshot_bench();
+    println!("### SMSH v1 Binary Snapshot Roundtrip ({} agents, FNV-1a checksummed)", snap.agents);
+    println!("| Metric                     | Value              |");
+    println!("|----------------------------|--------------------|");
+    println!("| Snapshot Size              | {:<14.2} KB  |", snap.snapshot_kb);
+    println!("| Save Latency               | {:<14.2} ms  |", snap.save_ms);
+    println!("| Load + Verify Latency      | {:<14.2} ms  |", snap.load_ms);
 }
