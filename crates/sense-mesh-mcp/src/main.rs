@@ -2,8 +2,8 @@
 //!
 //! Subcommands:
 //! - `sense-mesh mcp [--state PATH] [--agent NAME] [--group NAME]`
-//! - `sense-mesh hook pre-edit [--state PATH] [--agent NAME] [--group NAME]`
-//! - `sense-mesh hook session-start [--state PATH] [--agent NAME] [--group NAME]`
+//! - `sense-mesh hook pre-edit [--state PATH] [--agent NAME] [--format auto|claude|antigravity]`
+//! - `sense-mesh hook session-start [--state PATH] [--agent NAME] [--format auto|claude|antigravity]`
 //! - `sense-mesh daemon [--state PATH] [--interval-ms N] [--once]`
 //! - `sense-mesh status [--state PATH] [--agent NAME]`
 
@@ -12,22 +12,32 @@
 mod json;
 mod store;
 
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sense_mesh_core::{FactKey, Scope, StaleReason};
 
 use crate::json::{JsonValue, parse_json};
-use crate::store::{MeshStore, PutFactParams, default_state_path, hash_file_fnv1a};
+use crate::store::{
+    MeshStore, PutFactParams, default_state_path, hash_file_fnv1a, with_locked_store,
+};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HookFormat {
+    Auto,
+    Claude,
+    Antigravity,
+}
 
 #[derive(Clone, Debug)]
 struct CliOpts {
     state_path: PathBuf,
     agent_name: String,
     group_name: String,
+    hook_format: HookFormat,
     interval_ms: u64,
     once: bool,
 }
@@ -46,6 +56,7 @@ impl Default for CliOpts {
             state_path: default_state_path(),
             agent_name,
             group_name,
+            hook_format: HookFormat::Auto,
             interval_ms: 2000,
             once: false,
         }
@@ -74,6 +85,17 @@ fn parse_opts(args: &[String]) -> CliOpts {
             "--group" => {
                 if let Some(v) = args.get(i + 1) {
                     opts.group_name = v.clone();
+                    i += 2;
+                    continue;
+                }
+            }
+            "--format" => {
+                if let Some(v) = args.get(i + 1) {
+                    opts.hook_format = match v.trim().to_ascii_lowercase().as_str() {
+                        "claude" => HookFormat::Claude,
+                        "antigravity" | "agy" => HookFormat::Antigravity,
+                        _ => HookFormat::Auto,
+                    };
                     i += 2;
                     continue;
                 }
@@ -142,7 +164,7 @@ fn tools_list_value() -> JsonValue {
         ("group", "string", "Group name when scope is group"),
         ("agent", "string", "Optional caller agent name override"),
         ("file_path", "string", "Optional file path on disk to hash and bind"),
-        ("lease_sec", "integer", "Optional lease duration in seconds (mapped to ticks)"),
+        ("lease_sec", "integer", "Optional wall-clock lease duration in seconds"),
     ];
     let get_props = vec![
         ("query", "string", "Natural language or identifier search query"),
@@ -200,6 +222,18 @@ fn tools_list_value() -> JsonValue {
                 vec!["fact_key", "epoch", "is_valid"],
             ),
             tool(
+                "mesh_transfer",
+                "Transfer ownership of a fact/contract from the current owner to another agent.",
+                vec![
+                    ("fact_key", "string", "Fact key name"),
+                    ("to_agent", "string", "Target agent name that becomes the new owner"),
+                    ("agent", "string", "Optional current owner agent name override"),
+                    ("group", "string", "Optional current owner group override"),
+                    ("to_group", "string", "Optional target agent group override"),
+                ],
+                vec!["fact_key", "to_agent"],
+            ),
+            tool(
                 "mesh_retract",
                 "Retract a fact owned by this agent and propagate MESI invalidation.",
                 vec![
@@ -218,13 +252,12 @@ fn tools_list_value() -> JsonValue {
     )])
 }
 
-fn call_tool(
+fn call_tool_on_store(
     store: &mut MeshStore,
     opts: &CliOpts,
     tool_name: &str,
     args: &JsonValue,
 ) -> Result<JsonValue, String> {
-    store.reload_if_exists();
     let caller_agent = args
         .get("agent")
         .and_then(JsonValue::as_str)
@@ -249,18 +282,17 @@ fn call_tool(
                 .and_then(JsonValue::as_str)
                 .unwrap_or("public");
             let file_path = args.get("file_path").and_then(JsonValue::as_str);
-            let lease_ticks = args
-                .get("lease_sec")
-                .and_then(JsonValue::as_u64)
-                .or_else(|| args.get("lease_ticks").and_then(JsonValue::as_u64));
+            let lease_sec = args.get("lease_sec").and_then(JsonValue::as_u64);
+            let lease_ticks = args.get("lease_ticks").and_then(JsonValue::as_u64);
 
-            let (fk, epoch, file_hash) = store.put_fact(&PutFactParams {
+            let out = store.put_fact(&PutFactParams {
                 agent_name: caller_agent,
                 group_name: caller_group,
                 fact_key_name,
                 text,
                 scope_str,
                 file_path,
+                lease_sec,
                 lease_ticks,
             })?;
             store.save()?;
@@ -268,14 +300,24 @@ fn call_tool(
             let mut fields = vec![
                 ("ok", JsonValue::Bool(true)),
                 ("fact_key", JsonValue::Str(fact_key_name.to_string())),
-                ("fact_key_hash", JsonValue::Str(format!("0x{:016x}", fk.0))),
-                ("epoch", JsonValue::Int(epoch as i64)),
+                (
+                    "fact_key_hash",
+                    JsonValue::Str(format!("0x{:016x}", out.fact_key.0)),
+                ),
+                ("epoch", JsonValue::Int(out.epoch as i64)),
                 ("scope", JsonValue::Str(scope_str.to_string())),
                 ("agent", JsonValue::Str(caller_agent.to_string())),
+                (
+                    "took_over_expired_lease",
+                    JsonValue::Bool(out.took_over_expired_lease),
+                ),
             ];
+            if let Some(exp) = out.lease_expires_unix {
+                fields.push(("lease_expires_unix", JsonValue::Int(exp as i64)));
+            }
             if let Some(fp) = file_path {
                 fields.push(("file_path", JsonValue::Str(fp.to_string())));
-                if let Some(h) = file_hash {
+                if let Some(h) = out.file_hash {
                     fields.push(("file_hash", JsonValue::Str(format!("0x{h:016x}"))));
                 }
             }
@@ -297,7 +339,7 @@ fn call_tool(
                 .mesh
                 .query_agent_text(reader, query, top_k)
                 .map_err(|e| format!("query failed: {e}"))?;
-            // Persist recorded read receipts so subsequent `mesh_changed` / `pre-edit` sees them.
+            // Persist recorded read receipts and directory sharers under the lock.
             store.save()?;
 
             let items: Vec<JsonValue> = hits
@@ -306,7 +348,8 @@ fn call_tool(
                     JsonValue::obj(vec![
                         ("fact_key", JsonValue::Str(store.fact_name(h.fact_key))),
                         ("epoch", JsonValue::Int(h.epoch as i64)),
-                        ("origin", JsonValue::Int(i64::from(h.origin.0))),
+                        ("origin", JsonValue::Str(store.agent_name(h.origin))),
+                        ("origin_id", JsonValue::Int(i64::from(h.origin.0))),
                         ("scope", JsonValue::Str(scope_label(h.scope))),
                         ("score", JsonValue::Float(f64::from(h.score))),
                         ("via_2hop", JsonValue::Bool(h.via_2hop)),
@@ -349,9 +392,7 @@ fn call_tool(
                             ("current_epoch", JsonValue::Int(current_epoch as i64)),
                             (
                                 "new_text",
-                                JsonValue::Str(
-                                    new_payload.as_deref().unwrap_or("").to_string(),
-                                ),
+                                JsonValue::Str(new_payload.as_deref().unwrap_or("").to_string()),
                             ),
                         ]),
                         StaleReason::Retracted { old_epoch } => JsonValue::obj(vec![
@@ -420,6 +461,40 @@ fn call_tool(
                 ("evidence", JsonValue::Str(evidence.to_string())),
             ]))
         }
+        "mesh_transfer" => {
+            let fact_key_name = args
+                .get("fact_key")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "missing required string argument 'fact_key'".to_string())?;
+            let to_agent = args
+                .get("to_agent")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "missing required string argument 'to_agent'".to_string())?;
+            let to_group = args
+                .get("to_group")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(caller_group);
+
+            let fk = store.transfer_fact(
+                caller_agent,
+                caller_group,
+                to_agent,
+                to_group,
+                fact_key_name,
+            )?;
+            store.save()?;
+
+            Ok(JsonValue::obj(vec![
+                ("ok", JsonValue::Bool(true)),
+                ("fact_key", JsonValue::Str(fact_key_name.to_string())),
+                (
+                    "fact_key_hash",
+                    JsonValue::Str(format!("0x{:016x}", fk.0)),
+                ),
+                ("from_agent", JsonValue::Str(caller_agent.to_string())),
+                ("to_agent", JsonValue::Str(to_agent.to_string())),
+            ]))
+        }
         "mesh_retract" => {
             let fact_key_name = args
                 .get("fact_key")
@@ -431,6 +506,7 @@ fn call_tool(
                 .mesh
                 .retract(author, fk)
                 .map_err(|e| format!("retract failed: {e}"))?;
+            store.meta.leases_expires_unix.remove(&fk.0);
             store.mesh.tick_gossip();
             store.save()?;
 
@@ -471,11 +547,13 @@ fn call_tool(
     }
 }
 
-fn handle_jsonrpc_line(
-    line: &str,
-    store: &mut MeshStore,
-    opts: &CliOpts,
-) -> Option<JsonValue> {
+fn call_tool(opts: &CliOpts, tool_name: &str, args: &JsonValue) -> Result<JsonValue, String> {
+    with_locked_store(&opts.state_path, |store| {
+        call_tool_on_store(store, opts, tool_name, args)
+    })
+}
+
+fn handle_jsonrpc_line(line: &str, opts: &CliOpts) -> Option<JsonValue> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -557,7 +635,7 @@ fn handle_jsonrpc_line(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| JsonValue::obj(vec![]));
-            let result = match call_tool(store, opts, name, &args) {
+            let result = match call_tool(opts, name, &args) {
                 Ok(payload) => JsonValue::obj(vec![
                     (
                         "content",
@@ -600,7 +678,6 @@ fn handle_jsonrpc_line(
 }
 
 fn run_mcp_stdio(opts: &CliOpts) -> Result<(), String> {
-    let mut store = MeshStore::open(opts.state_path.clone())?;
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -610,7 +687,7 @@ fn run_mcp_stdio(opts: &CliOpts) -> Result<(), String> {
             Ok(l) => l,
             Err(_) => break,
         };
-        if let Some(resp) = handle_jsonrpc_line(&line, &mut store, opts) {
+        if let Some(resp) = handle_jsonrpc_line(&line, opts) {
             let encoded = resp.to_json_string();
             let _ = writeln!(out, "{encoded}");
             let _ = out.flush();
@@ -619,7 +696,35 @@ fn run_mcp_stdio(opts: &CliOpts) -> Result<(), String> {
     Ok(())
 }
 
+fn detect_hook_format(requested: HookFormat, parsed: Option<&JsonValue>) -> HookFormat {
+    match requested {
+        HookFormat::Claude => HookFormat::Claude,
+        HookFormat::Antigravity => HookFormat::Antigravity,
+        HookFormat::Auto => {
+            if let Some(v) = parsed
+                && (v.get("toolCall").is_some()
+                    || v.get("conversationId").is_some()
+                    || v.get("hookEventName").is_some())
+            {
+                return HookFormat::Antigravity;
+            }
+            HookFormat::Claude
+        }
+    }
+}
+
 fn extract_hook_file_path(v: &JsonValue) -> Option<String> {
+    // Antigravity PreToolUse: toolCall.args.{Path, TargetFile, file_path, path}
+    if let Some(tc_args) = v.get("toolCall").and_then(|tc| tc.get("args")) {
+        for key in ["Path", "TargetFile", "file_path", "path"] {
+            if let Some(s) = tc_args.get(key).and_then(JsonValue::as_str)
+                && !s.trim().is_empty()
+            {
+                return Some(s.to_string());
+            }
+        }
+    }
+    // Claude Code PreToolUse: tool_input.{file_path, path, TargetFile, Path}
     if let Some(ti) = v.get("tool_input") {
         for key in ["file_path", "path", "TargetFile", "Path"] {
             if let Some(s) = ti.get(key).and_then(JsonValue::as_str)
@@ -629,7 +734,7 @@ fn extract_hook_file_path(v: &JsonValue) -> Option<String> {
             }
         }
     }
-    for key in ["file_path", "path"] {
+    for key in ["file_path", "path", "Path", "TargetFile"] {
         if let Some(s) = v.get(key).and_then(JsonValue::as_str)
             && !s.trim().is_empty()
         {
@@ -640,70 +745,72 @@ fn extract_hook_file_path(v: &JsonValue) -> Option<String> {
 }
 
 fn format_pre_edit_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
-    // Fail-open guarantee: if state does not exist or cannot be opened, emit `{}`.
+    // Fail-open guarantee: if state does not exist or cannot be locked/opened, emit `{}`.
     if !opts.state_path.exists() {
         return "{}".to_string();
     }
-    let Ok(mut store) = MeshStore::open(opts.state_path.clone()) else {
-        return "{}".to_string();
-    };
+    let parsed = parse_json(stdin_payload).ok();
+    let format = detect_hook_format(opts.hook_format, parsed.as_ref());
+    let target_file = parsed.as_ref().and_then(extract_hook_file_path);
 
-    let target_file = parse_json(stdin_payload)
-        .ok()
-        .and_then(|v| extract_hook_file_path(&v));
+    let warnings_res = with_locked_store(&opts.state_path, |store| {
+        let changed_files = store.refresh_file_bindings_from_disk();
+        let mut target_changed = 0usize;
+        if let Some(ref tf) = target_file
+            && let Some(new_hash) = hash_file_fnv1a(Path::new(tf))
+        {
+            target_changed = store.mesh.mark_file_changed(tf, new_hash);
+        }
 
-    // Re-hash bound files on disk (including target_file if bound).
-    let changed_files = store.refresh_file_bindings_from_disk();
-    if let Some(ref tf) = target_file
-        && let Some(new_hash) = hash_file_fnv1a(Path::new(tf))
-    {
-        let _ = store.mesh.mark_file_changed(tf, new_hash);
-    }
-
-    let mut warnings: Vec<String> = Vec::new();
-    if let Some(&(aid, _)) = store.meta.agents.get(&opts.agent_name) {
-        let agent = sense_mesh_core::AgentId(aid);
-        if let Ok(notices) = store.mesh.changed_since_read(agent, false) {
-            for n in notices {
-                let kname = store.fact_name(n.fact_key);
-                match n.reason {
-                    StaleReason::Superseded {
-                        old_epoch,
-                        current_epoch,
-                        new_payload,
-                    } => warnings.push(format!(
-                        "[STALE] {kname} updated ep {old_epoch} -> {current_epoch}: {}",
-                        new_payload.as_deref().unwrap_or("")
-                    )),
-                    StaleReason::Retracted { old_epoch } => warnings.push(format!(
-                        "[RETRACTED] {kname} (you read ep {old_epoch}) was retracted"
-                    )),
-                    StaleReason::ScopeRevoked { old_epoch } => warnings.push(format!(
-                        "[SCOPE REVOKED] {kname} (you read ep {old_epoch}) is no longer readable"
-                    )),
-                    StaleReason::FileChanged { file_path, .. } => warnings.push(format!(
-                        "[FILE CHANGED] {kname} bound file changed on disk: {file_path}"
-                    )),
+        let mut warnings: Vec<String> = Vec::new();
+        if let Some(&(aid, _)) = store.meta.agents.get(&opts.agent_name) {
+            let agent = sense_mesh_core::AgentId(aid);
+            if let Ok(notices) = store.mesh.changed_since_read(agent, false) {
+                for n in notices {
+                    let kname = store.fact_name(n.fact_key);
+                    match n.reason {
+                        StaleReason::Superseded {
+                            old_epoch,
+                            current_epoch,
+                            new_payload,
+                        } => warnings.push(format!(
+                            "[STALE] {kname} updated ep {old_epoch} -> {current_epoch}: {}",
+                            new_payload.as_deref().unwrap_or("")
+                        )),
+                        StaleReason::Retracted { old_epoch } => warnings.push(format!(
+                            "[RETRACTED] {kname} (you read ep {old_epoch}) was retracted"
+                        )),
+                        StaleReason::ScopeRevoked { old_epoch } => warnings.push(format!(
+                            "[SCOPE REVOKED] {kname} (you read ep {old_epoch}) is no longer readable"
+                        )),
+                        StaleReason::FileChanged { file_path, .. } => warnings.push(format!(
+                            "[FILE CHANGED] {kname} bound file changed on disk: {file_path}"
+                        )),
+                    }
                 }
             }
         }
-    }
 
-    if let Some(ref tf) = target_file {
-        for (fk, ep, _owner, dirty) in store.mesh.facts_bound_to_file(tf) {
-            let kname = store.fact_name(fk);
-            if dirty.is_some() {
-                warnings.push(format!(
-                    "[BOUND FILE DIRTY] {kname} (ep {ep}) bound to {tf} changed on disk"
-                ));
+        if let Some(ref tf) = target_file {
+            for (fk, ep, _owner, dirty) in store.mesh.facts_bound_to_file(tf) {
+                let kname = store.fact_name(fk);
+                if dirty.is_some() {
+                    warnings.push(format!(
+                        "[BOUND FILE DIRTY] {kname} (ep {ep}) bound to {tf} changed on disk"
+                    ));
+                }
             }
         }
-    }
 
-    if changed_files > 0 {
-        let _ = store.save();
-    }
+        if changed_files > 0 || target_changed > 0 {
+            let _ = store.save();
+        }
+        Ok(warnings)
+    });
 
+    let Ok(warnings) = warnings_res else {
+        return "{}".to_string();
+    };
     if warnings.is_empty() {
         return "{}".to_string();
     }
@@ -713,62 +820,88 @@ fn format_pre_edit_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
         warnings.len(),
         warnings.join("\n")
     );
-    JsonValue::obj(vec![(
-        "hookSpecificOutput",
-        JsonValue::obj(vec![
-            ("hookEventName", JsonValue::Str("PreToolUse".to_string())),
-            ("additionalContext", JsonValue::Str(summary)),
-        ]),
-    )])
-    .to_json_string()
+    match format {
+        HookFormat::Antigravity => JsonValue::obj(vec![
+            ("decision", JsonValue::Str("allow".to_string())),
+            ("reason", JsonValue::Str(summary)),
+        ])
+        .to_json_string(),
+        HookFormat::Claude | HookFormat::Auto => JsonValue::obj(vec![(
+            "hookSpecificOutput",
+            JsonValue::obj(vec![
+                ("hookEventName", JsonValue::Str("PreToolUse".to_string())),
+                ("additionalContext", JsonValue::Str(summary)),
+            ]),
+        )])
+        .to_json_string(),
+    }
 }
 
-fn format_session_start_hook_output(opts: &CliOpts) -> String {
+fn format_session_start_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
     if !opts.state_path.exists() {
         return "{}".to_string();
     }
-    let Ok(mut store) = MeshStore::open(opts.state_path.clone()) else {
+    let parsed = parse_json(stdin_payload).ok();
+    let format = detect_hook_format(opts.hook_format, parsed.as_ref());
+
+    let msg_res = with_locked_store(&opts.state_path, |store| {
+        let changed = store.refresh_file_bindings_from_disk();
+        let st = store.mesh.stats();
+        if st.directory_lines == 0 {
+            return Ok(None);
+        }
+        let mut stale_n = 0usize;
+        if let Some(&(aid, _)) = store.meta.agents.get(&opts.agent_name)
+            && let Ok(notices) = store
+                .mesh
+                .changed_since_read(sense_mesh_core::AgentId(aid), false)
+        {
+            stale_n = notices.len();
+        }
+        if changed > 0 {
+            let _ = store.save();
+        }
+        Ok(Some(format!(
+            "sense-mesh active: {} agents, {} live contracts, {} stale reads for '{}'. Call mesh_changed before editing shared contracts.",
+            st.agent_count, st.directory_lines, stale_n, opts.agent_name
+        )))
+    });
+
+    let Ok(Some(msg)) = msg_res else {
         return "{}".to_string();
     };
-    let _ = store.refresh_file_bindings_from_disk();
-    let st = store.mesh.stats();
-    if st.directory_lines == 0 {
-        return "{}".to_string();
-    }
 
-    let mut stale_n = 0usize;
-    if let Some(&(aid, _)) = store.meta.agents.get(&opts.agent_name)
-        && let Ok(notices) = store
-            .mesh
-            .changed_since_read(sense_mesh_core::AgentId(aid), false)
-    {
-        stale_n = notices.len();
+    match format {
+        HookFormat::Antigravity => JsonValue::obj(vec![(
+            "injectSteps",
+            JsonValue::Array(vec![JsonValue::obj(vec![(
+                "systemMessage",
+                JsonValue::obj(vec![("systemMessage", JsonValue::Str(msg))]),
+            )])]),
+        )])
+        .to_json_string(),
+        HookFormat::Claude | HookFormat::Auto => JsonValue::obj(vec![(
+            "hookSpecificOutput",
+            JsonValue::obj(vec![
+                ("hookEventName", JsonValue::Str("SessionStart".to_string())),
+                ("additionalContext", JsonValue::Str(msg)),
+            ]),
+        )])
+        .to_json_string(),
     }
-
-    let msg = format!(
-        "sense-mesh active: {} agents, {} live contracts, {} stale reads for '{}'. Call mesh_changed before editing shared contracts.",
-        st.agent_count, st.directory_lines, stale_n, opts.agent_name
-    );
-    JsonValue::obj(vec![(
-        "hookSpecificOutput",
-        JsonValue::obj(vec![
-            ("hookEventName", JsonValue::Str("SessionStart".to_string())),
-            ("additionalContext", JsonValue::Str(msg)),
-        ]),
-    )])
-    .to_json_string()
 }
 
 fn run_daemon(opts: &CliOpts) -> Result<(), String> {
-    let mut store = MeshStore::open(opts.state_path.clone())?;
     loop {
-        store.reload_if_exists();
-        let changed = store.refresh_file_bindings_from_disk();
-        store.mesh.tick_gossip();
-        let _ = store.mesh.gc_stale_epochs(0);
-        if changed > 0 || !opts.state_path.exists() {
-            store.save()?;
-        }
+        with_locked_store(&opts.state_path, |store| {
+            let changed = store.refresh_file_bindings_from_disk();
+            store.mesh.tick_gossip();
+            let _ = store.mesh.gc_stale_epochs(0);
+            if changed > 0 || !opts.state_path.exists() {
+                store.save()?;
+            }
+            Ok(())
+        })?;
         if opts.once {
             break;
         }
@@ -778,38 +911,54 @@ fn run_daemon(opts: &CliOpts) -> Result<(), String> {
 }
 
 fn run_status(opts: &CliOpts) -> Result<(), String> {
-    let mut store = MeshStore::open(opts.state_path.clone())?;
-    let _ = store.refresh_file_bindings_from_disk();
-    let st = store.mesh.stats();
-    let stale_n = store
-        .meta
-        .agents
-        .get(&opts.agent_name)
-        .and_then(|&(aid, _)| {
-            store
-                .mesh
-                .changed_since_read(sense_mesh_core::AgentId(aid), false)
-                .ok()
-        })
-        .map_or(0, |v| v.len());
+    with_locked_store(&opts.state_path, |store| {
+        let _ = store.refresh_file_bindings_from_disk();
+        let st = store.mesh.stats();
+        let stale_n = store
+            .meta
+            .agents
+            .get(&opts.agent_name)
+            .and_then(|&(aid, _)| {
+                store
+                    .mesh
+                    .changed_since_read(sense_mesh_core::AgentId(aid), false)
+                    .ok()
+            })
+            .map_or(0, |v| v.len());
 
-    println!("state:               {}", opts.state_path.display());
-    println!("agents:              {}", st.agent_count);
-    println!("directory_lines:     {}", st.directory_lines);
-    println!("shared_payloads:     {}", st.shared_payloads);
-    println!("mesi_invalidations:  {}", st.total_mesi_invalidations);
-    println!("trust_evictions:     {}", st.total_trust_evictions);
-    println!("approx_ram_bytes:    {}", st.approx_ram_bytes);
-    println!("stale_for_agent:     {} ({})", stale_n, opts.agent_name);
-    Ok(())
+        println!("state:               {}", opts.state_path.display());
+        println!("agents:              {}", st.agent_count);
+        println!("directory_lines:     {}", st.directory_lines);
+        println!("shared_payloads:     {}", st.shared_payloads);
+        println!("mesi_invalidations:  {}", st.total_mesi_invalidations);
+        println!("trust_evictions:     {}", st.total_trust_evictions);
+        println!("approx_ram_bytes:    {}", st.approx_ram_bytes);
+        println!("stale_for_agent:     {} ({})", stale_n, opts.agent_name);
+        Ok(())
+    })
+}
+
+fn read_stdin_if_piped() -> String {
+    let mut buf = String::new();
+    if !io::stdin().is_terminal() {
+        let _ = io::stdin().read_to_string(&mut buf);
+    }
+    buf
 }
 
 fn print_usage() {
-    eprintln!("sense-mesh {} (zero-dep Pure-Rust MCP & stale-read hooks)", env!("CARGO_PKG_VERSION"));
+    eprintln!(
+        "sense-mesh {} (zero-dep Pure-Rust MCP & stale-read hooks)",
+        env!("CARGO_PKG_VERSION")
+    );
     eprintln!("Usage:");
     eprintln!("  sense-mesh mcp [--state PATH] [--agent NAME] [--group NAME]");
-    eprintln!("  sense-mesh hook pre-edit [--state PATH] [--agent NAME]");
-    eprintln!("  sense-mesh hook session-start [--state PATH] [--agent NAME]");
+    eprintln!(
+        "  sense-mesh hook pre-edit [--state PATH] [--agent NAME] [--format auto|claude|antigravity]"
+    );
+    eprintln!(
+        "  sense-mesh hook session-start [--state PATH] [--agent NAME] [--format auto|claude|antigravity]"
+    );
     eprintln!("  sense-mesh daemon [--state PATH] [--interval-ms N] [--once]");
     eprintln!("  sense-mesh status [--state PATH] [--agent NAME]");
 }
@@ -834,12 +983,12 @@ fn main() {
             let opts = parse_opts(args.get(2..).unwrap_or(&[]));
             match sub {
                 "pre-edit" => {
-                    let mut buf = String::new();
-                    let _ = io::stdin().read_to_string(&mut buf);
+                    let buf = read_stdin_if_piped();
                     println!("{}", format_pre_edit_hook_output(&opts, &buf));
                 }
                 "session-start" => {
-                    println!("{}", format_session_start_hook_output(&opts));
+                    let buf = read_stdin_if_piped();
+                    println!("{}", format_session_start_hook_output(&opts, &buf));
                 }
                 _ => {
                     // Fail-open on unknown hook subcommand.
@@ -869,6 +1018,7 @@ fn main() {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     fn temp_path(tag: &str) -> PathBuf {
@@ -887,6 +1037,9 @@ mod tests {
         let mut meta = p.as_os_str().to_os_string();
         meta.push(".meta.json");
         let _ = std::fs::remove_file(PathBuf::from(meta));
+        let mut lock = p.as_os_str().to_os_string();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(PathBuf::from(lock));
     }
 
     #[test]
@@ -900,15 +1053,14 @@ mod tests {
             state_path: state.clone(),
             agent_name: "billing".to_string(),
             group_name: "commerce".to_string(),
+            hook_format: HookFormat::Auto,
             interval_ms: 1000,
             once: true,
         };
-        let mut store = MeshStore::open(state.clone()).unwrap();
 
         // 1. initialize + tools/list
         let init_resp = handle_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
-            &mut store,
             &opts,
         )
         .unwrap();
@@ -916,7 +1068,6 @@ mod tests {
 
         let list_resp = handle_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
-            &mut store,
             &opts,
         )
         .unwrap();
@@ -929,6 +1080,7 @@ mod tests {
         assert!(tools.contains("mesh_get"));
         assert!(tools.contains("mesh_changed"));
         assert!(tools.contains("mesh_verify"));
+        assert!(tools.contains("mesh_transfer"));
 
         // 2. Agent `billing` puts contract bound to watched_file
         let put_req = JsonValue::obj(vec![
@@ -963,24 +1115,45 @@ mod tests {
                 ]),
             ),
         ]);
-        let put_resp = handle_jsonrpc_line(&put_req.to_json_string(), &mut store, &opts).unwrap();
+        let put_resp = handle_jsonrpc_line(&put_req.to_json_string(), &opts).unwrap();
         assert!(put_resp.to_json_string().contains("\"isError\":false"));
 
-        // 3. Agent `gateway` queries via mesh_get (records read receipt)
+        // 3. Agent `gateway` queries via mesh_get -> verifies human-readable origin name AND origin_id!
         let get_req = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mesh_get","arguments":{"agent":"gateway","query":"ChargeRequest amount_cents","top_k":3}}}"#;
-        let get_resp = handle_jsonrpc_line(get_req, &mut store, &opts).unwrap();
-        assert!(get_resp.to_json_string().contains("amount_cents"));
+        let get_resp = handle_jsonrpc_line(get_req, &opts).unwrap();
+        let get_str = get_resp.to_json_string();
+        assert!(get_str.contains("amount_cents"), "missing payload: {get_str}");
+        assert!(
+            get_str.contains("\\\"origin\\\":\\\"billing\\\""),
+            "expected human-readable origin name 'billing': {get_str}"
+        );
+        assert!(
+            get_str.contains("\\\"origin_id\\\":0"),
+            "expected numeric origin_id 0: {get_str}"
+        );
 
         // 4. Agent `billing` supersedes contract to v2
         let sup_req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mesh_put","arguments":{"agent":"billing","fact_key":"contract:billing:ChargeRequest","text":"ChargeRequest v2 uses amount_minor:i64 + currency","scope":"public"}}}"#;
-        let sup_resp = handle_jsonrpc_line(sup_req, &mut store, &opts).unwrap();
+        let sup_resp = handle_jsonrpc_line(sup_req, &opts).unwrap();
         assert!(sup_resp.to_json_string().contains("\"isError\":false"));
 
-        // 5. `pre-edit` hook for `gateway` MUST warn before editing code and finish fast!
+        // Verify MESI invalidation counter incremented from gateway's query_agent_text read!
+        let stats_req = r#"{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"mesh_stats","arguments":{}}}"#;
+        let stats_resp = handle_jsonrpc_line(stats_req, &opts).unwrap();
+        assert!(
+            !stats_resp
+                .to_json_string()
+                .contains("\\\"mesi_invalidations\\\":0"),
+            "expected mesi_invalidations >= 1 after supersede: {}",
+            stats_resp.to_json_string()
+        );
+
+        // 5. `pre-edit` hook for `gateway` warns before editing code and finishes fast!
         let gw_opts = CliOpts {
             state_path: state.clone(),
             agent_name: "gateway".to_string(),
             group_name: "platform".to_string(),
+            hook_format: HookFormat::Auto,
             interval_ms: 1000,
             once: true,
         };
@@ -1006,35 +1179,283 @@ mod tests {
 
         // 6. Agent `gateway` calls mesh_changed(ack=true) -> gets superseded notice
         let ch_req = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mesh_changed","arguments":{"agent":"gateway","ack":true}}}"#;
-        let ch_resp = handle_jsonrpc_line(ch_req, &mut store, &opts).unwrap();
+        let ch_resp = handle_jsonrpc_line(ch_req, &opts).unwrap();
         let ch_str = ch_resp.to_json_string();
         assert!(ch_str.contains("superseded"), "expected superseded notice: {ch_str}");
         assert!(ch_str.contains("amount_minor"), "expected new text: {ch_str}");
 
-        // 7. Now modify the watched file on disk -> mesh_changed must detect file_changed!
+        // 7. Modify the watched file on disk -> mesh_changed must detect file_changed!
         std::fs::write(&watched_file, b"message ChargeRequest { int64 amount_minor = 2; }")
             .unwrap();
-        let ch_file_resp = handle_jsonrpc_line(ch_req, &mut store, &opts).unwrap();
+        let ch_file_resp = handle_jsonrpc_line(ch_req, &opts).unwrap();
         assert!(
             ch_file_resp.to_json_string().contains("file_changed"),
             "expected file_changed notice: {}",
             ch_file_resp.to_json_string()
         );
 
-        // 8. mesh_verify + mesh_stats + mesh_retract
-        let stats_req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mesh_stats","arguments":{}}}"#;
-        let stats_resp = handle_jsonrpc_line(stats_req, &mut store, &opts).unwrap();
-        assert!(stats_resp.to_json_string().contains("directory_lines"));
-
+        // 8. mesh_retract + session-start
         let ret_req = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"mesh_retract","arguments":{"agent":"billing","fact_key":"contract:billing:ChargeRequest"}}}"#;
-        let ret_resp = handle_jsonrpc_line(ret_req, &mut store, &opts).unwrap();
+        let ret_resp = handle_jsonrpc_line(ret_req, &opts).unwrap();
         assert!(ret_resp.to_json_string().contains("tombstone_epoch"));
 
-        let sess_out = format_session_start_hook_output(&gw_opts);
+        let sess_out = format_session_start_hook_output(&gw_opts, "{}");
         assert!(sess_out.contains("sense-mesh active") || sess_out == "{}");
 
         cleanup_state(&state);
         let _ = std::fs::remove_file(&watched_file);
+    }
+
+    #[test]
+    fn concurrent_eight_threads_locked_store_zero_lost_updates() {
+        let state = Arc::new(temp_path("lock8"));
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let st = Arc::clone(&state);
+            handles.push(std::thread::spawn(move || {
+                let agent = format!("worker-{t}");
+                let fk = format!("contract:concurrent:{t}");
+                let txt = format!("Concurrent contract payload unique_worker_{t:02}");
+                with_locked_store(&st, |store| {
+                    store.put_fact(&PutFactParams {
+                        agent_name: &agent,
+                        group_name: "swarm",
+                        fact_key_name: &fk,
+                        text: &txt,
+                        scope_str: "public",
+                        file_path: None,
+                        lease_sec: None,
+                        lease_ticks: None,
+                    })?;
+                    store.save()
+                })
+                .unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Verify all 8 distinct keys survived with zero lost updates
+        with_locked_store(&state, |store| {
+            let reader = store.ensure_agent("auditor", "swarm")?;
+            assert_eq!(store.meta.fact_names.len(), 8);
+            assert_eq!(store.mesh.stats().directory_lines, 8);
+            for t in 0..8usize {
+                let fk = FactKey::from_name(&format!("contract:concurrent:{t}"));
+                assert!(
+                    store.mesh.fact_owner(fk).is_some(),
+                    "missing directory line for worker {t}"
+                );
+                let q = format!("unique_worker_{t:02}");
+                let hits = store
+                    .mesh
+                    .query_agent_text(reader, &q, 3)
+                    .map_err(|e| e.to_string())?;
+                assert!(
+                    hits.iter()
+                        .any(|h| h.payload.contains(&format!("unique_worker_{t:02}"))),
+                    "missing concurrent write from worker {t}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        cleanup_state(&state);
+    }
+
+    #[test]
+    fn wall_clock_lease_sec_takeover_and_mesh_transfer() {
+        let state = temp_path("lease_transfer");
+        let opts = CliOpts {
+            state_path: state.clone(),
+            agent_name: "alpha".to_string(),
+            group_name: "core".to_string(),
+            hook_format: HookFormat::Auto,
+            interval_ms: 1000,
+            once: true,
+        };
+
+        // 1. Alpha writes contract with long active lease (3600s) -> Beta is blocked
+        let put_long = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mesh_put","arguments":{"agent":"alpha","fact_key":"api:lock","text":"v1 locked by alpha","scope":"public","lease_sec":3600}}}"#;
+        let r1 = handle_jsonrpc_line(put_long, &opts).unwrap();
+        assert!(r1.to_json_string().contains("\"isError\":false"));
+
+        let beta_try = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mesh_put","arguments":{"agent":"beta","fact_key":"api:lock","text":"v2 hijack","scope":"public"}}}"#;
+        let r2 = handle_jsonrpc_line(beta_try, &opts).unwrap();
+        assert!(
+            r2.to_json_string().contains("\"isError\":true"),
+            "beta must be rejected while wall-clock lease is active: {}",
+            r2.to_json_string()
+        );
+
+        // 2. Alpha writes another contract with lease_sec=0 (already expired by wall clock) -> Beta takes over automatically!
+        let put_exp = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_put","arguments":{"agent":"alpha","fact_key":"api:ephemeral","text":"v1 expiring","scope":"public","lease_sec":0}}}"#;
+        let r3 = handle_jsonrpc_line(put_exp, &opts).unwrap();
+        assert!(r3.to_json_string().contains("\"isError\":false"));
+
+        let beta_takeover = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mesh_put","arguments":{"agent":"beta","fact_key":"api:ephemeral","text":"v2 taken over by beta","scope":"public"}}}"#;
+        let r4 = handle_jsonrpc_line(beta_takeover, &opts).unwrap();
+        let r4s = r4.to_json_string();
+        assert!(r4s.contains("\"isError\":false"), "takeover failed: {r4s}");
+        assert!(
+            r4s.contains("\\\"took_over_expired_lease\\\":true"),
+            "expected took_over_expired_lease=true: {r4s}"
+        );
+
+        // 3. Explicit mesh_transfer of `api:lock` from alpha -> beta
+        let xfer = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mesh_transfer","arguments":{"agent":"alpha","fact_key":"api:lock","to_agent":"beta"}}}"#;
+        let r5 = handle_jsonrpc_line(xfer, &opts).unwrap();
+        assert!(
+            r5.to_json_string().contains("\"isError\":false"),
+            "transfer failed: {}",
+            r5.to_json_string()
+        );
+
+        // Now beta can update `api:lock`, and alpha is rejected!
+        let beta_ok = handle_jsonrpc_line(beta_try, &opts).unwrap();
+        assert!(
+            beta_ok.to_json_string().contains("\"isError\":false"),
+            "beta should own api:lock after transfer: {}",
+            beta_ok.to_json_string()
+        );
+        let alpha_denied = handle_jsonrpc_line(put_long, &opts).unwrap();
+        assert!(
+            alpha_denied.to_json_string().contains("\"isError\":true"),
+            "alpha must lose ownership after transfer"
+        );
+
+        cleanup_state(&state);
+    }
+
+    #[test]
+    fn hooks_support_both_claude_and_antigravity_formats() {
+        let state = temp_path("hook_formats");
+        let watched = temp_path("hook_target");
+        std::fs::write(&watched, b"pub const VERSION: u32 = 1;").unwrap();
+
+        // Seed contract, let `worker` read it, then supersede so `worker` has a stale read
+        with_locked_store(&state, |store| {
+            store.put_fact(&PutFactParams {
+                agent_name: "owner",
+                group_name: "g",
+                fact_key_name: "contract:ver",
+                text: "VERSION is 1",
+                scope_str: "public",
+                file_path: Some(&watched.to_string_lossy()),
+                lease_sec: None,
+                lease_ticks: None,
+            })?;
+            let worker = store.ensure_agent("worker", "g")?;
+            let _ = store
+                .mesh
+                .query_agent_text(worker, "VERSION", 3)
+                .map_err(|e| e.to_string())?;
+            store.put_fact(&PutFactParams {
+                agent_name: "owner",
+                group_name: "g",
+                fact_key_name: "contract:ver",
+                text: "VERSION bumped to 2",
+                scope_str: "public",
+                file_path: Some(&watched.to_string_lossy()),
+                lease_sec: None,
+                lease_ticks: None,
+            })?;
+            store.save()
+        })
+        .unwrap();
+
+        let opts = CliOpts {
+            state_path: state.clone(),
+            agent_name: "worker".to_string(),
+            group_name: "g".to_string(),
+            hook_format: HookFormat::Auto,
+            interval_ms: 1000,
+            once: true,
+        };
+
+        // 1. Claude Code input (`tool_input.file_path`) -> hookSpecificOutput format
+        let claude_in = JsonValue::obj(vec![(
+            "tool_input",
+            JsonValue::obj(vec![(
+                "file_path",
+                JsonValue::Str(watched.to_string_lossy().to_string()),
+            )]),
+        )])
+        .to_json_string();
+        let claude_pre = format_pre_edit_hook_output(&opts, &claude_in);
+        let cp = parse_json(&claude_pre).unwrap();
+        assert_eq!(
+            cp.get("hookSpecificOutput")
+                .and_then(|o| o.get("hookEventName"))
+                .and_then(JsonValue::as_str),
+            Some("PreToolUse")
+        );
+        assert!(
+            cp.get("hookSpecificOutput")
+                .and_then(|o| o.get("additionalContext"))
+                .and_then(JsonValue::as_str)
+                .is_some_and(|s| s.contains("[STALE] contract:ver"))
+        );
+
+        // 2. Antigravity input (`toolCall.args.Path`) -> auto-detects Antigravity PreToolUse format
+        let agy_in = JsonValue::obj(vec![
+            ("conversationId", JsonValue::Str("conv-1".to_string())),
+            (
+                "toolCall",
+                JsonValue::obj(vec![
+                    ("name", JsonValue::Str("edit_file".to_string())),
+                    (
+                        "args",
+                        JsonValue::obj(vec![(
+                            "Path",
+                            JsonValue::Str(watched.to_string_lossy().to_string()),
+                        )]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json_string();
+        assert_eq!(
+            extract_hook_file_path(&parse_json(&agy_in).unwrap()).as_deref(),
+            Some(watched.to_string_lossy().as_ref())
+        );
+        let agy_pre = format_pre_edit_hook_output(&opts, &agy_in);
+        let ap = parse_json(&agy_pre).unwrap();
+        assert_eq!(ap.get("decision").and_then(JsonValue::as_str), Some("allow"));
+        assert!(
+            ap.get("reason")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|s| s.contains("[STALE] contract:ver")),
+            "unexpected Antigravity pre-edit output: {agy_pre}"
+        );
+
+        // 3. SessionStart for both Claude Code and Antigravity
+        let claude_ss = format_session_start_hook_output(&opts, "{}");
+        assert!(claude_ss.contains("hookSpecificOutput"));
+
+        let agy_ss = format_session_start_hook_output(
+            &opts,
+            r#"{"conversationId":"conv-1","hookEventName":"SessionStart"}"#,
+        );
+        let as_json = parse_json(&agy_ss).unwrap();
+        assert!(
+            as_json
+                .get("injectSteps")
+                .and_then(|v| match v {
+                    JsonValue::Array(a) => a.first(),
+                    _ => None,
+                })
+                .and_then(|s| s.get("systemMessage"))
+                .and_then(|sm| sm.get("systemMessage"))
+                .and_then(JsonValue::as_str)
+                .is_some_and(|s| s.contains("sense-mesh active")),
+            "unexpected Antigravity session-start output: {agy_ss}"
+        );
+
+        cleanup_state(&state);
+        let _ = std::fs::remove_file(&watched);
     }
 
     #[test]
@@ -1044,10 +1465,11 @@ mod tests {
             state_path: missing,
             agent_name: "a".to_string(),
             group_name: "g".to_string(),
+            hook_format: HookFormat::Auto,
             interval_ms: 1000,
             once: true,
         };
         assert_eq!(format_pre_edit_hook_output(&opts, "{}"), "{}");
-        assert_eq!(format_session_start_hook_output(&opts), "{}");
+        assert_eq!(format_session_start_hook_output(&opts, "{}"), "{}");
     }
 }

@@ -1,9 +1,11 @@
-//! Persistent `SMSH v3` + atomic JSON metadata registry for `sense-mesh-mcp`.
+//! Persistent `SMSH v3` + atomic JSON metadata registry with exclusive `File::lock()`
+//! concurrency protection for `sense-mesh-mcp`.
 //!
 //! Multiple IDE windows, CLI calls, and `pre-edit` hooks share the same state file
-//! cleanly without an external database.
+//! cleanly without an external database and without lost updates.
 
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,11 +15,18 @@ use sense_mesh_core::{
 
 use crate::json::{JsonValue, parse_json};
 
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RegistryMeta {
     pub agents: BTreeMap<String, (u32, u16)>,
     pub groups: BTreeMap<String, u16>,
     pub fact_names: BTreeMap<u64, String>,
+    pub leases_expires_unix: BTreeMap<u64, u64>,
     pub next_group_id: u16,
 }
 
@@ -41,12 +50,17 @@ impl RegistryMeta {
         for (&fk, name) in &self.fact_names {
             facts_map.insert(fk.to_string(), JsonValue::Str(name.clone()));
         }
+        let mut leases_map = BTreeMap::new();
+        for (&fk, &exp) in &self.leases_expires_unix {
+            leases_map.insert(fk.to_string(), JsonValue::Int(exp as i64));
+        }
         JsonValue::obj(vec![
-            ("version", JsonValue::Int(1)),
+            ("version", JsonValue::Int(2)),
             ("next_group_id", JsonValue::Int(i64::from(self.next_group_id))),
             ("agents", JsonValue::Object(agents_map)),
             ("groups", JsonValue::Object(groups_map)),
             ("fact_names", JsonValue::Object(facts_map)),
+            ("leases_expires_unix", JsonValue::Object(leases_map)),
         ])
     }
 
@@ -88,6 +102,15 @@ impl RegistryMeta {
                 }
             }
         }
+        if let Some(leases) = v.get("leases_expires_unix").and_then(JsonValue::as_object) {
+            for (k_str, exp_v) in leases {
+                if let Ok(fk) = k_str.parse::<u64>()
+                    && let Some(exp) = exp_v.as_u64()
+                {
+                    meta.leases_expires_unix.insert(fk, exp);
+                }
+            }
+        }
         meta
     }
 }
@@ -124,6 +147,12 @@ fn meta_path_for(state_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn lock_path_for(state_path: &Path) -> PathBuf {
+    let mut os = state_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
 fn default_mesh_config() -> MeshConfig {
     MeshConfig {
         coherence_mode: CoherenceMode::DirectoryPush,
@@ -140,6 +169,38 @@ fn default_mesh_config() -> MeshConfig {
         seed: 2_026_110,
         ..MeshConfig::default()
     }
+}
+
+/// Execute `f` while holding an exclusive OS file lock on `<state_path>.lock`.
+///
+/// Guarantees atomic `open/reload -> mutate -> save` across concurrent MCP windows,
+/// daemon ticks, and `pre-edit` / `session-start` hooks with zero lost updates.
+pub fn with_locked_store<T, F>(state_path: &Path, f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut MeshStore) -> Result<T, String>,
+{
+    if let Some(parent) = state_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create state dir: {e}"))?;
+    }
+    let lock_path = lock_path_for(state_path);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("failed to open lock file {}: {e}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .map_err(|e| format!("failed to acquire lock {}: {e}", lock_path.display()))?;
+
+    let mut store = MeshStore::open(state_path.to_path_buf())?;
+    let res = f(&mut store);
+    let _ = lock_file.unlock();
+    res
 }
 
 impl MeshStore {
@@ -168,20 +229,6 @@ impl MeshStore {
             mesh,
             meta,
         })
-    }
-
-    pub fn reload_if_exists(&mut self) {
-        if self.state_path.exists()
-            && let Ok(m) = SenseMesh::load_from_file(&self.state_path)
-        {
-            self.mesh = m;
-        }
-        if self.meta_path.exists()
-            && let Ok(raw) = std::fs::read_to_string(&self.meta_path)
-            && let Ok(v) = parse_json(&raw)
-        {
-            self.meta = RegistryMeta::from_json(&v);
-        }
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -250,6 +297,15 @@ impl MeshStore {
         Ok(id)
     }
 
+    pub fn agent_name(&self, id: AgentId) -> String {
+        for (name, &(aid, _)) in &self.meta.agents {
+            if aid == id.0 {
+                return name.clone();
+            }
+        }
+        format!("agent:{}", id.0)
+    }
+
     pub fn fact_name(&self, key: FactKey) -> String {
         self.meta
             .fact_names
@@ -274,18 +330,26 @@ pub struct PutFactParams<'a> {
     pub text: &'a str,
     pub scope_str: &'a str,
     pub file_path: Option<&'a str>,
+    pub lease_sec: Option<u64>,
     pub lease_ticks: Option<u64>,
 }
 
+pub struct PutFactOutcome {
+    pub fact_key: FactKey,
+    pub epoch: u64,
+    pub file_hash: Option<u64>,
+    pub lease_expires_unix: Option<u64>,
+    pub took_over_expired_lease: bool,
+}
+
 impl MeshStore {
-    pub fn put_fact(
-        &mut self,
-        params: &PutFactParams<'_>,
-    ) -> Result<(FactKey, u64, Option<u64>), String> {
+    pub fn put_fact(&mut self, params: &PutFactParams<'_>) -> Result<PutFactOutcome, String> {
         let author = self.ensure_agent(params.agent_name, params.group_name)?;
         let scope = self.parse_scope(params.scope_str, params.group_name);
         let fk = FactKey::from_name(params.fact_key_name);
         let vec = hash_text_64(params.text);
+        let now = now_unix_secs();
+        let mut took_over = false;
 
         let res = match self.mesh.write_with_lease(
             author,
@@ -297,8 +361,23 @@ impl MeshStore {
         ) {
             Ok(r) => r,
             Err(sense_mesh_core::MeshError::NotOwner { .. }) => {
-                // Allow claiming an expired lease transparently; otherwise surface error.
-                if self.mesh.claim_expired(fk, author).is_ok() {
+                // Check wall-clock lease expiration first, then fallback to tick-based lease expiry.
+                let wall_expired = self
+                    .meta
+                    .leases_expires_unix
+                    .get(&fk.0)
+                    .is_some_and(|&exp| now >= exp);
+                let claimed = if wall_expired {
+                    if let Some(cur_owner) = self.mesh.fact_owner(fk) {
+                        self.mesh.transfer_owner(fk, cur_owner, author).is_ok()
+                    } else {
+                        false
+                    }
+                } else {
+                    self.mesh.claim_expired(fk, author).is_ok()
+                };
+                if claimed {
+                    took_over = true;
                     self.mesh
                         .write_with_lease(
                             author,
@@ -308,7 +387,7 @@ impl MeshStore {
                             params.text.to_string(),
                             params.lease_ticks,
                         )
-                        .map_err(|e| format!("write after claim_expired failed: {e}"))?
+                        .map_err(|e| format!("write after lease takeover failed: {e}"))?
                 } else {
                     return Err("fact is currently owned by another agent".to_string());
                 }
@@ -318,6 +397,15 @@ impl MeshStore {
         self.meta
             .fact_names
             .insert(fk.0, params.fact_key_name.to_string());
+
+        let lease_expires_unix = if let Some(sec) = params.lease_sec {
+            let exp = now.saturating_add(sec);
+            self.meta.leases_expires_unix.insert(fk.0, exp);
+            Some(exp)
+        } else {
+            self.meta.leases_expires_unix.remove(&fk.0);
+            None
+        };
 
         let mut hashed = None;
         if let Some(fp) = params.file_path
@@ -330,11 +418,31 @@ impl MeshStore {
 
         // Propagate to peers right away so other windows see the update on next query.
         self.mesh.tick_gossip();
-        Ok((fk, res.epoch, hashed))
+        Ok(PutFactOutcome {
+            fact_key: fk,
+            epoch: res.epoch,
+            file_hash: hashed,
+            lease_expires_unix,
+            took_over_expired_lease: took_over,
+        })
     }
-}
 
-impl MeshStore {
+    pub fn transfer_fact(
+        &mut self,
+        from_agent: &str,
+        from_group: &str,
+        to_agent: &str,
+        to_group: &str,
+        fact_key_name: &str,
+    ) -> Result<FactKey, String> {
+        let cur_owner = self.ensure_agent(from_agent, from_group)?;
+        let new_owner = self.ensure_agent(to_agent, to_group)?;
+        let fk = FactKey::from_name(fact_key_name);
+        self.mesh
+            .transfer_owner(fk, cur_owner, new_owner)
+            .map_err(|e| format!("transfer_owner failed: {e}"))?;
+        Ok(fk)
+    }
 
     /// Re-hash all bound files on disk and mark any changed files in the mesh.
     pub fn refresh_file_bindings_from_disk(&mut self) -> usize {
