@@ -13,13 +13,13 @@ pub use sense_core::{
     graph::MicroGraph,
     lexical::{SupersedeRelation, check_zero_llm_supersede},
     simd,
-    wal::fnv1a_64,
+    wal::{fnv1a_32, fnv1a_64},
 };
 
 #[cfg(target_arch = "wasm32")]
 pub use wasm_shims::{
     Codec, MicroGraph, QueryRepr, SenseConfig, SenseCoreEngine, SourceType, SupersedeRelation,
-    check_zero_llm_supersede, encode_ptr_key, fnv1a_64, simd,
+    check_zero_llm_supersede, encode_ptr_key, fnv1a_32, fnv1a_64, simd,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -125,6 +125,16 @@ mod wasm_shims {
 
     pub fn check_zero_llm_supersede(_old: &str, _new: &str, _cos: f32) -> SupersedeRelation {
         SupersedeRelation::Distinct
+    }
+
+    #[inline]
+    pub fn fnv1a_32(bytes: &[u8]) -> u32 {
+        let mut h = 0x811c_9dc5u32;
+        for &b in bytes {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        h
     }
 
     #[inline]

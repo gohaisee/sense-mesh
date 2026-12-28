@@ -8,7 +8,7 @@
 //! - Per-agent online 1.58-bit STE trust immunity against Byzantine/hallucinating agents.
 
 use core::fmt;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::coherence::{CoherenceMode, FactDirectory, MesiState, TombstoneTable};
@@ -53,6 +53,13 @@ pub struct MeshConfig {
     pub retraction_fanout: usize,
     /// Minimum 1.58-bit cosine score required to return a candidate on `query_agent`.
     pub query_sim_thresh: f32,
+    /// Minimum number of independent trusted peers required to quarantine an origin via
+    /// peer immune retractions (slander protection, default `2`).
+    pub immune_quorum_k: u8,
+    /// Number of superseded/retracted epochs retained by GC (`0` = constant RAM plateau).
+    pub keep_history_epochs: u64,
+    /// Trigger automatic incremental GC after this many dead epochs accumulate (`0` = manual only).
+    pub auto_gc_dead_threshold: usize,
     /// Deterministic PRNG seed for topology and gossip sampling.
     pub seed: u64,
 }
@@ -73,6 +80,9 @@ impl Default for MeshConfig {
             gossip_batch_size: 4,
             retraction_fanout: 6,
             query_sim_thresh: 0.30,
+            immune_quorum_k: 2,
+            keep_history_epochs: 0,
+            auto_gc_dead_threshold: 256,
             seed: 0x5E45_E001_2026_0100,
         }
     }
@@ -137,6 +147,15 @@ pub struct MeshQueryHit {
     pub via_2hop: bool,
 }
 
+/// Outcome of running [`SenseMesh::gc_stale_epochs`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcReport {
+    pub payloads_removed: usize,
+    pub graph_docs_removed: usize,
+    pub directory_lines_pruned: usize,
+    pub total_gc_runs: u64,
+}
+
 /// Telemetry counters for a single gossip tick.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TickReport {
@@ -147,6 +166,8 @@ pub struct TickReport {
     pub trust_evictions: u64,
     pub scope_blocks: u64,
     pub stale_drops: u64,
+    pub slander_drops: u64,
+    pub slander_backfires: u64,
 }
 
 /// Aggregate health and resource snapshot for [`SenseMesh`].
@@ -156,6 +177,7 @@ pub struct MeshStats {
     pub tick: u64,
     pub directory_lines: usize,
     pub shared_payloads: usize,
+    pub graph_docs: usize,
     pub total_live_slots: usize,
     pub total_envelopes_sent: u64,
     pub total_envelopes_accepted: u64,
@@ -163,6 +185,9 @@ pub struct MeshStats {
     pub total_stale_drops: u64,
     pub total_trust_evictions: u64,
     pub total_ste_updates: u64,
+    pub total_slander_drops: u64,
+    pub total_slander_backfires: u64,
+    pub total_gc_runs: u64,
     pub quarantined_peer_links: usize,
     pub scope_audit: ScopeAudit,
     pub envelope_bytes: usize,
@@ -171,28 +196,39 @@ pub struct MeshStats {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct AgentSlot {
-    env: GossipEnvelope,
-    relay: AgentId,
-    corroborations: u8,
-    last_tick: u32,
+pub(crate) struct AgentSlot {
+    pub(crate) env: GossipEnvelope,
+    pub(crate) relay: AgentId,
+    pub(crate) corroborations: u8,
+    pub(crate) last_tick: u32,
+    pub(crate) locally_verified: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AccusationEntry {
+    accused: AgentId,
+    last_fact_key: u64,
+    last_epoch: u64,
+    reporters: [AgentId; 4],
+    reporter_count: u8,
+    proven_count: u8,
+    weighted_votes: f32,
 }
 
 #[derive(Debug, Clone)]
-struct PrivateEntry {
-    fact_key: FactKey,
-    epoch: u64,
-    bit_key: [u8; BIT_KEY_BYTES],
-    payload: Arc<str>,
+pub(crate) struct PrivateEntry {
+    pub(crate) fact_key: FactKey,
+    pub(crate) epoch: u64,
+    pub(crate) bit_key: [u8; BIT_KEY_BYTES],
+    pub(crate) payload: Arc<str>,
 }
 
 #[derive(Debug, Clone)]
-struct StoredFact {
-    payload: Arc<str>,
-    origin: AgentId,
-    scope: Scope,
-    #[allow(dead_code)]
-    bit_key: [u8; BIT_KEY_BYTES],
+pub(crate) struct StoredFact {
+    pub(crate) payload: Arc<str>,
+    pub(crate) origin: AgentId,
+    pub(crate) scope: Scope,
+    pub(crate) bit_key: [u8; BIT_KEY_BYTES],
 }
 
 /// Content-addressed shared payload store for non-Private facts (stored once, fetched lazily).
@@ -270,10 +306,24 @@ impl SharedMicroGraph {
         self.graph.upsert(doc_id, text);
     }
 
-    fn remove(&mut self, key: FactKey, epoch: u64) {
+    fn remove(&mut self, key: FactKey, epoch: u64) -> bool {
         if let Some(doc_id) = self.key_to_doc.remove(&(key.0, epoch)) {
             self.doc_to_meta.remove(&doc_id);
             self.graph.remove(doc_id);
+            return true;
+        }
+        false
+    }
+
+    fn doc_count(&self) -> usize {
+        self.key_to_doc.len()
+    }
+
+    fn shrink_if_sparse(&mut self) {
+        if self.key_to_doc.capacity() > self.key_to_doc.len().saturating_mul(4).saturating_add(256)
+        {
+            self.key_to_doc.shrink_to_fit();
+            self.doc_to_meta.shrink_to_fit();
         }
     }
 
@@ -303,19 +353,21 @@ impl SharedMicroGraph {
 }
 
 /// Per-agent memory state: bounded L1 40B BitPointer cache, tombstones, online STE trust,
-/// bounded peer list, and private `SenseCoreEngine`.
+/// bounded peer list, bounded accusation quorum ring, and private `SenseCoreEngine`.
 #[derive(Debug, Clone)]
-struct AgentNode {
-    identity: AgentIdentity,
-    slots: Vec<AgentSlot>,
-    private_entries: Vec<PrivateEntry>,
-    tombstones: TombstoneTable,
-    retraction_outbox: Vec<GossipEnvelope>,
-    neighbors: Vec<AgentId>,
-    trust: TrustController,
-    local_engine: Option<Box<SenseCoreEngine>>,
-    gossip_cursor: usize,
-    next_private_epoch: u64,
+pub(crate) struct AgentNode {
+    pub(crate) identity: AgentIdentity,
+    pub(crate) slots: Vec<AgentSlot>,
+    pub(crate) private_entries: Vec<PrivateEntry>,
+    pub(crate) tombstones: TombstoneTable,
+    local_refuted: TombstoneTable,
+    pub(crate) retraction_outbox: Vec<GossipEnvelope>,
+    pub(crate) neighbors: Vec<AgentId>,
+    pub(crate) trust: TrustController,
+    pub(crate) local_engine: Option<Box<SenseCoreEngine>>,
+    pub(crate) gossip_cursor: usize,
+    pub(crate) next_private_epoch: u64,
+    pending_accusations: Vec<AccusationEntry>,
 }
 
 impl AgentNode {
@@ -332,13 +384,81 @@ impl AgentNode {
             slots: Vec::new(),
             private_entries: Vec::new(),
             tombstones: TombstoneTable::new(cfg.tombstone_capacity),
+            local_refuted: TombstoneTable::new(cfg.tombstone_capacity),
             retraction_outbox: Vec::new(),
             neighbors: Vec::new(),
             trust: TrustController::new(trust_cfg),
             local_engine,
             gossip_cursor: 0,
             next_private_epoch: 1,
+            pending_accusations: Vec::new(),
         }
+    }
+
+    /// Record a unique trusted reporter's accusation against `accused`.
+    /// Tracks both total distinct reporters and proven (`ok > 0 && bad == 0`) reporters.
+    fn record_accusation(
+        &mut self,
+        fact_key: u64,
+        epoch: u64,
+        accused: AgentId,
+        reporter: AgentId,
+        reporter_trust: f32,
+        reporter_proven: bool,
+    ) -> (u8, u8, f32) {
+        if let Some(entry) = self
+            .pending_accusations
+            .iter_mut()
+            .find(|e| e.accused == accused)
+        {
+            entry.last_fact_key = fact_key;
+            entry.last_epoch = epoch;
+            let n = (entry.reporter_count as usize).min(entry.reporters.len());
+            if entry.reporters[..n].contains(&reporter) {
+                return (entry.reporter_count, entry.proven_count, entry.weighted_votes);
+            }
+            if n < entry.reporters.len() {
+                entry.reporters[n] = reporter;
+            }
+            entry.reporter_count = entry.reporter_count.saturating_add(1);
+            if reporter_proven {
+                entry.proven_count = entry.proven_count.saturating_add(1);
+            }
+            entry.weighted_votes += reporter_trust;
+            return (entry.reporter_count, entry.proven_count, entry.weighted_votes);
+        }
+        if self.pending_accusations.len() >= 64 {
+            self.pending_accusations.remove(0);
+        }
+        let mut reporters = [AgentId(0); 4];
+        reporters[0] = reporter;
+        let proven_count = u8::from(reporter_proven);
+        self.pending_accusations.push(AccusationEntry {
+            accused,
+            last_fact_key: fact_key,
+            last_epoch: epoch,
+            reporters,
+            reporter_count: 1,
+            proven_count,
+            weighted_votes: reporter_trust,
+        });
+        (1, proven_count, reporter_trust)
+    }
+
+    /// Remove and return all reporters who falsely accused `origin` of fabricating a valid fact.
+    fn drain_false_accusers(&mut self, accused_origin: AgentId) -> Vec<AgentId> {
+        let mut accusers = Vec::new();
+        let mut i = 0usize;
+        while i < self.pending_accusations.len() {
+            if self.pending_accusations[i].accused == accused_origin {
+                let entry = self.pending_accusations.swap_remove(i);
+                let n = (entry.reporter_count as usize).min(entry.reporters.len());
+                accusers.extend_from_slice(&entry.reporters[..n]);
+            } else {
+                i += 1;
+            }
+        }
+        accusers
     }
 
     fn ensure_local_engine(&mut self, budget_bytes: usize) -> &mut SenseCoreEngine {
@@ -455,18 +575,22 @@ fn make_local_sense_engine(budget_bytes: usize) -> SenseCoreEngine {
 /// Coherent 1.58-bit swarm memory fabric for 1..10,000+ agents on a single CPU.
 #[derive(Debug, Clone)]
 pub struct SenseMesh {
-    cfg: MeshConfig,
-    agents: Vec<AgentNode>,
-    directory: FactDirectory,
+    pub(crate) cfg: MeshConfig,
+    pub(crate) agents: Vec<AgentNode>,
+    pub(crate) directory: FactDirectory,
     payloads: PayloadStore,
     graph: SharedMicroGraph,
-    rng: DeterministicRng,
-    tick: u64,
-    subset_cursor: usize,
-    total_envelopes_sent: u64,
-    total_envelopes_accepted: u64,
-    total_stale_drops: u64,
-    scope_audit: ScopeAudit,
+    pub(crate) rng: DeterministicRng,
+    pub(crate) tick: u64,
+    pub(crate) subset_cursor: usize,
+    pub(crate) total_envelopes_sent: u64,
+    pub(crate) total_envelopes_accepted: u64,
+    pub(crate) total_stale_drops: u64,
+    pub(crate) total_slander_drops: u64,
+    pub(crate) total_slander_backfires: u64,
+    pub(crate) total_gc_runs: u64,
+    dead_epochs_since_gc: usize,
+    pub(crate) scope_audit: ScopeAudit,
 }
 
 impl SenseMesh {
@@ -484,6 +608,10 @@ impl SenseMesh {
             total_envelopes_sent: 0,
             total_envelopes_accepted: 0,
             total_stale_drops: 0,
+            total_slander_drops: 0,
+            total_slander_backfires: 0,
+            total_gc_runs: 0,
+            dead_epochs_since_gc: 0,
             scope_audit: ScopeAudit::default(),
         }
     }
@@ -684,7 +812,8 @@ impl SenseMesh {
         let is_supersede = epoch > 1;
 
         if let Some(old_ep) = prev_epoch {
-            self.graph.remove(fact_key, old_ep);
+            let _ = self.graph.remove(fact_key, old_ep);
+            self.dead_epochs_since_gc = self.dead_epochs_since_gc.saturating_add(1);
         }
 
         self.payloads.insert(
@@ -750,6 +879,7 @@ impl SenseMesh {
                 relay: author,
                 corroborations: 1,
                 last_tick: tick_u32,
+                locally_verified: true,
             },
             self.cfg.agent_l1_capacity,
         );
@@ -775,6 +905,7 @@ impl SenseMesh {
             auto_superseded = sup;
         }
 
+        self.maybe_auto_gc();
         Ok(WriteResult {
             fact_key,
             epoch,
@@ -828,7 +959,8 @@ impl SenseMesh {
         };
 
         if let Some(old_ep) = prev_epoch {
-            self.graph.remove(fact_key, old_ep);
+            let _ = self.graph.remove(fact_key, old_ep);
+            self.dead_epochs_since_gc = self.dead_epochs_since_gc.saturating_add(1);
         }
 
         let retr_env = GossipEnvelope::new_retraction(fact_key, tomb_epoch, author, scope);
@@ -873,6 +1005,7 @@ impl SenseMesh {
             }
         }
 
+        self.maybe_auto_gc();
         Ok(RetractResult {
             fact_key,
             tombstone_epoch: tomb_epoch,
@@ -927,10 +1060,131 @@ impl SenseMesh {
                 relay: attacker,
                 corroborations: 0,
                 last_tick: tick_u32,
+                locally_verified: false,
             },
             self.cfg.agent_l1_capacity,
         );
+        self.dead_epochs_since_gc = self.dead_epochs_since_gc.saturating_add(1);
+        self.maybe_auto_gc();
         Ok(())
+    }
+
+    /// Inject a forged peer-immune retraction (slander / false-accusation attack) from a
+    /// Byzantine attacker accusing an honest `accused_origin` of fabricating `(fact_key, epoch)`.
+    pub fn inject_slander_retraction(
+        &mut self,
+        attacker: AgentId,
+        target_fact_key: FactKey,
+        target_epoch: u64,
+        accused_origin: AgentId,
+        scope: Scope,
+        target_key_vec: &[f32],
+    ) -> Result<(), MeshError> {
+        let ai = attacker.0 as usize;
+        if ai >= self.agents.len() {
+            return Err(MeshError::UnknownAgent(attacker));
+        }
+        if scope == Scope::Private {
+            return Ok(());
+        }
+        let bit_key = encode_bit_key(target_key_vec);
+        let forged = GossipEnvelope::new_peer_immune_retraction(
+            target_fact_key,
+            target_epoch,
+            accused_origin,
+            scope,
+            bit_key,
+        );
+        self.agents[ai].queue_retraction(forged);
+        Ok(())
+    }
+
+    /// Deterministically garbage-collect superseded, retracted, and unreferenced epochs from
+    /// `PayloadStore`, `SharedMicroGraph`, and excess retracted lines from `FactDirectory`.
+    ///
+    /// Pass `keep_history_epochs == 0` for constant-RAM operation or `> 0` to preserve
+    /// historical epochs for point-in-time auditing.
+    pub fn gc_stale_epochs(&mut self, keep_history_epochs: u64) -> GcReport {
+        // 1. Collect every (fact_key, epoch) still referenced by any live agent slot.
+        let mut live_refs: HashSet<(u64, u64)> = HashSet::new();
+        for a in &self.agents {
+            for s in &a.slots {
+                if s.env.mesi_state().is_valid() {
+                    live_refs.insert((s.env.fact_key, s.env.epoch));
+                }
+            }
+        }
+
+        // 2. Sweep stale/unreferenced epochs from PayloadStore and SharedMicroGraph.
+        let mut to_remove: Vec<(u64, u64)> = Vec::new();
+        for &(fk_u64, ep) in self.payloads.records.keys() {
+            if live_refs.contains(&(fk_u64, ep)) {
+                continue;
+            }
+            let is_dead = match self.directory.get(FactKey(fk_u64)) {
+                Some(line) => {
+                    if line.retracted {
+                        ep.saturating_add(keep_history_epochs) <= line.current_epoch
+                    } else {
+                        ep < line.current_epoch
+                            && ep.saturating_add(keep_history_epochs) < line.current_epoch
+                    }
+                }
+                None => {
+                    // Unregistered/Byzantine claim no longer held by any agent.
+                    keep_history_epochs == 0
+                }
+            };
+            if is_dead {
+                to_remove.push((fk_u64, ep));
+            }
+        }
+
+        let mut graph_docs_removed = 0usize;
+        for &(fk_u64, ep) in &to_remove {
+            self.payloads.records.remove(&(fk_u64, ep));
+            if self.graph.remove(FactKey(fk_u64), ep) {
+                graph_docs_removed += 1;
+            }
+        }
+        if self.payloads.records.capacity()
+            > self.payloads.records.len().saturating_mul(4).saturating_add(256)
+        {
+            self.payloads.records.shrink_to_fit();
+        }
+        self.graph.shrink_if_sparse();
+
+        // 3. Compact excess retracted directory lines when keep_history_epochs == 0.
+        let directory_lines_pruned = if keep_history_epochs == 0 {
+            let mut active_keys: HashSet<u64> = HashSet::new();
+            for &(fk_u64, _) in self.payloads.records.keys() {
+                active_keys.insert(fk_u64);
+            }
+            for &(fk_u64, _) in &live_refs {
+                active_keys.insert(fk_u64);
+            }
+            self.directory
+                .prune_retracted(256, |fk| active_keys.contains(&fk.0))
+        } else {
+            0
+        };
+
+        self.dead_epochs_since_gc = 0;
+        self.total_gc_runs = self.total_gc_runs.saturating_add(1);
+        GcReport {
+            payloads_removed: to_remove.len(),
+            graph_docs_removed,
+            directory_lines_pruned,
+            total_gc_runs: self.total_gc_runs,
+        }
+    }
+
+    fn maybe_auto_gc(&mut self) {
+        let thresh = self.cfg.auto_gc_dead_threshold;
+        if thresh > 0 && self.dead_epochs_since_gc >= thresh {
+            let keep = self.cfg.keep_history_epochs;
+            let _ = self.gc_stale_epochs(keep);
+        }
     }
 
     /// Strictly causal post-acceptance verification feedback for an agent (for example after
@@ -980,22 +1234,37 @@ impl SenseMesh {
             );
         }
 
-        if !is_valid {
-            self.agents[ai].slots.swap_remove(pos);
-            if self.cfg.enable_mesi {
-                self.agents[ai].tombstones.record(fact_key, epoch);
-                if self.cfg.enable_trust {
-                    // Propagate a 40-byte causal immune retraction carrying the refuted BitPointer
-                    // signature (0 extra wire bytes) so neighbors evict and adapt their STE filters.
-                    let retr = GossipEnvelope::new_retraction_with_key(
-                        fact_key,
-                        epoch,
-                        origin,
-                        scope,
-                        slot.env.bit_key,
-                    );
-                    self.agents[ai].queue_retraction(retr);
+        if is_valid {
+            self.agents[ai].slots[pos].locally_verified = true;
+            if origin != agent {
+                self.agents[ai].trust.heal_verified_origin(origin, tick_u32);
+            }
+            // Retroactive slander backfire: penalize any peer that falsely accused this honest origin!
+            let false_accusers = self.agents[ai].drain_false_accusers(origin);
+            for accuser in false_accusers {
+                if accuser != agent {
+                    self.agents[ai]
+                        .trust
+                        .record_slander_penalty(accuser, tick_u32);
+                    self.total_slander_backfires = self.total_slander_backfires.saturating_add(1);
                 }
+            }
+        } else {
+            self.agents[ai].slots.swap_remove(pos);
+            self.agents[ai].local_refuted.record(fact_key, epoch);
+            self.dead_epochs_since_gc = self.dead_epochs_since_gc.saturating_add(1);
+            // NOTE: Never insert peer-refuted facts into the MESI `TombstoneTable` (which is
+            // reserved strictly for authoritative `OwnerRetraction`s), so anti-entropy snoop
+            // can never convert a peer complaint into a forged OwnerRetraction.
+            if self.cfg.enable_mesi && self.cfg.enable_trust {
+                let retr = GossipEnvelope::new_peer_immune_retraction(
+                    fact_key,
+                    epoch,
+                    origin,
+                    scope,
+                    slot.env.bit_key,
+                );
+                self.agents[ai].queue_retraction(retr);
             }
         }
         Ok(true)
@@ -1107,6 +1376,10 @@ impl SenseMesh {
             .total_envelopes_accepted
             .saturating_add(report.envelopes_accepted);
         self.total_stale_drops = self.total_stale_drops.saturating_add(report.stale_drops);
+        self.total_slander_drops = self.total_slander_drops.saturating_add(report.slander_drops);
+        self.total_slander_backfires = self
+            .total_slander_backfires
+            .saturating_add(report.slander_backfires);
         report
     }
 
@@ -1145,47 +1418,197 @@ impl SenseMesh {
         let fk = env.fact_key();
         let tick_u32 = self.tick as u32;
 
-        // 2. MESI Retraction Envelope handling (epidemic invalidation + causal trust blame).
+        // 2. MESI Retraction handling: strictly split OwnerRetraction vs PeerImmuneRetraction
+        // to defeat slander / false-accusation attacks without a central moderator.
         if env.is_retraction() {
             if !self.cfg.enable_mesi {
                 return;
             }
+
+            if env.is_peer_immune_retraction() {
+                if !self.cfg.enable_trust {
+                    return;
+                }
+                let accused = env.origin();
+                let reporter_trust = self.agents[ri].trust.peer_score(sender);
+                let reporter_ok = self.agents[ri].trust.peer_ok_count(sender);
+                let reporter_bad = self.agents[ri].trust.peer_bad_count(sender);
+
+                // Defense A: Ignore complaints from already quarantined or net-negative reporters.
+                if reporter_trust < self.cfg.trust.quarantine_peer_thresh
+                    || reporter_bad > reporter_ok
+                {
+                    report.slander_drops = report.slander_drops.saturating_add(1);
+                    return;
+                }
+
+                // Defense B: Check whether `accused` is protected by receiver's own locally
+                // verified facts or corroborated live slots (across ANY fact from `accused`).
+                let slot_info = self.agents[ri]
+                    .slots
+                    .iter()
+                    .find(|s| s.env.fact_key == fk.0 && s.env.epoch == env.epoch)
+                    .map(|s| (s.locally_verified, s.corroborations, s.env.origin()));
+                let accused_ok = self.agents[ri].trust.peer_ok_count(accused);
+                let accused_has_verified_slot = self.agents[ri]
+                    .slots
+                    .iter()
+                    .any(|s| s.env.origin() == accused && s.locally_verified);
+                let accused_has_corrob_slot = self.agents[ri]
+                    .slots
+                    .iter()
+                    .any(|s| s.env.origin() == accused && s.corroborations >= 2);
+
+                let is_locally_verified = accused == receiver
+                    || accused_has_verified_slot
+                    || slot_info.is_some_and(|(ver, _, orig)| ver || orig == receiver);
+                if is_locally_verified {
+                    self.agents[ri]
+                        .trust
+                        .record_slander_penalty(sender, tick_u32);
+                    // Slander backfire counter-complaint with ZERO bit_key so honest topic
+                    // clusters are never penalized in peers' 1.58-bit STE weights.
+                    let counter = GossipEnvelope::new_peer_immune_retraction(
+                        FactKey(fk.0 ^ (u64::from(sender.0) << 32)),
+                        env.epoch,
+                        sender,
+                        scope,
+                        [0u8; BIT_KEY_BYTES],
+                    );
+                    self.agents[ri].queue_retraction(counter);
+                    report.slander_drops = report.slander_drops.saturating_add(1);
+                    report.slander_backfires = report.slander_backfires.saturating_add(1);
+                    return;
+                }
+
+                // Defense C: Per-accused quorum across independent trusted reporters.
+                // - Protected origins (`accused_ok > 0` or corroborated live slot) require
+                //   `quorum_k` PROVEN reporters (`ok > 0 && bad == 0`), blocking Byzantine slander.
+                // - Unverified origins (`accused_ok == 0`, not corroborated) require `quorum_k`
+                //   independent clean reporters (`weighted_votes >= 1.25`) or a proven reporter.
+                let reporter_proven = reporter_ok > 0 && reporter_bad == 0;
+                let (rep_count, proven_count, weighted_votes) = self.agents[ri].record_accusation(
+                    fk.0,
+                    env.epoch,
+                    accused,
+                    sender,
+                    reporter_trust,
+                    reporter_proven,
+                );
+                let has_corrob = accused_has_corrob_slot
+                    || slot_info.is_some_and(|(_, corrob, _)| corrob >= 2);
+                let quorum_k = self.cfg.immune_quorum_k.max(2);
+
+                let quorum_met = if accused_ok > 0 || has_corrob {
+                    proven_count >= quorum_k && weighted_votes >= 1.45
+                } else {
+                    (proven_count >= 1 && rep_count >= quorum_k)
+                        || (rep_count >= 4 && weighted_votes >= 2.60 && slot_info.is_some())
+                };
+                if !quorum_met {
+                    report.slander_drops = report.slander_drops.saturating_add(1);
+                    return;
+                }
+
+                // Quorum met: evict unverified local slot WITHOUT polluting MESI `TombstoneTable`
+                // (so snoop counter-invalidation can never forge an OwnerRetraction from complaints),
+                // and update peer reputation / 1.58-bit STE weights scaled by reporter trust.
+                let weight_scale = reporter_trust.clamp(0.3, 1.0);
+                let has_key_sig = env.bit_key.iter().any(|&b| b != 0);
+                let evicted = if !has_corrob {
+                    self.agents[ri].local_refuted.record(fk, env.epoch);
+                    self.agents[ri]
+                        .slots
+                        .iter()
+                        .position(|s| {
+                            s.env.fact_key == fk.0
+                                && s.env.epoch == env.epoch
+                                && !s.locally_verified
+                                && s.corroborations < 2
+                        })
+                        .map(|pos| self.agents[ri].slots.swap_remove(pos))
+                } else {
+                    None
+                };
+                let already_quarantined = self.agents[ri].trust.peer_score(accused)
+                    < self.cfg.trust.quarantine_peer_thresh;
+                if let Some(ev_slot) = evicted {
+                    if ev_slot.env.origin() != receiver {
+                        self.agents[ri].trust.record_causal_feedback(
+                            ev_slot.env.origin(),
+                            Some(ev_slot.relay),
+                            &ev_slot.env.bit_key,
+                            ev_slot.env.hop_count,
+                            scope,
+                            false,
+                            1.5 * weight_scale,
+                            tick_u32,
+                        );
+                    }
+                } else if accused != receiver {
+                    if has_key_sig {
+                        self.agents[ri].trust.record_causal_feedback(
+                            accused,
+                            None,
+                            &env.bit_key,
+                            env.hop_count,
+                            scope,
+                            false,
+                            0.25 * weight_scale,
+                            tick_u32,
+                        );
+                    } else {
+                        self.agents[ri]
+                            .trust
+                            .record_peer_only_blame(accused, tick_u32);
+                    }
+                }
+                // Propagate immune antibody once when newly quarantining an unverified origin
+                // after quorum is reached (bounded hop limit prevents amplification).
+                if !already_quarantined && !has_corrob && accused_ok == 0 && env.hop_count < 6 {
+                    report.retractions_propagated = report.retractions_propagated.saturating_add(1);
+                    let mut fwd = env;
+                    fwd.hop_count = fwd.hop_count.saturating_add(1);
+                    self.agents[ri].queue_retraction(fwd);
+                }
+                return;
+            }
+
+            // OwnerRetraction: verify authoritative ownership before applying; spoofed owner
+            // retractions trigger slander backfire and never invalidate the honest line!
+            let dir_owner_mismatch = self
+                .directory
+                .get(fk)
+                .is_some_and(|line| line.owner != env.origin());
+            let slot_owner_mismatch = self.agents[ri]
+                .slots
+                .iter()
+                .find(|s| s.env.fact_key == fk.0 && s.locally_verified)
+                .is_some_and(|s| s.env.origin() != env.origin());
+            if dir_owner_mismatch || slot_owner_mismatch {
+                self.agents[ri]
+                    .trust
+                    .record_slander_penalty(sender, tick_u32);
+                report.slander_drops = report.slander_drops.saturating_add(1);
+                report.slander_backfires = report.slander_backfires.saturating_add(1);
+                return;
+            }
+
             let advanced = self.agents[ri].tombstones.record(fk, env.epoch);
             let evicted = self.agents[ri].apply_invalidation(fk, env.epoch);
-            let has_key_sig = env.bit_key.iter().any(|&b| b != 0);
-            if let Some(ev_slot) = evicted {
-                // Only blame origin on a peer-verified refutation (`has_key_sig`) or when a
-                // different origin spoofed an authoritative owner's line. Normal owner-initiated
-                // `supersede` / `retract` (`!has_key_sig && same origin`) never penalizes the owner.
-                let should_blame = has_key_sig || ev_slot.env.origin() != env.origin();
-                if should_blame && ev_slot.env.origin() != receiver {
-                    self.agents[ri].trust.record_causal_feedback(
-                        ev_slot.env.origin(),
-                        Some(ev_slot.relay),
-                        &ev_slot.env.bit_key,
-                        ev_slot.env.hop_count,
-                        scope,
-                        false,
-                        1.5,
-                        tick_u32,
-                    );
-                }
-            } else if advanced
-                && has_key_sig
-                && env.origin() != receiver
-                && self.agents[ri].trust.peer_score(sender) >= 0.55
+            // Blame ONLY if an evicted slot had been spoofed by a different origin than the owner.
+            if let Some(ev_slot) = evicted
+                && ev_slot.env.origin() != env.origin()
+                && ev_slot.env.origin() != receiver
             {
-                // Causal immune antibody: trusted peer refuted `env.origin()` with `env.bit_key`.
-                // Quarantines the fabricating origin and applies a mild STE cluster nudge so
-                // mimicry attacks overlapping honest topics cannot cause false rejections.
                 self.agents[ri].trust.record_causal_feedback(
-                    env.origin(),
-                    None,
-                    &env.bit_key,
-                    env.hop_count,
+                    ev_slot.env.origin(),
+                    Some(ev_slot.relay),
+                    &ev_slot.env.bit_key,
+                    ev_slot.env.hop_count,
                     scope,
                     false,
-                    0.25,
+                    1.5,
                     tick_u32,
                 );
             }
@@ -1206,14 +1629,24 @@ impl SenseMesh {
             && env.epoch <= tomb_ep
         {
             report.stale_drops = report.stale_drops.saturating_add(1);
-            // Snoop counter-invalidation: push the tombstone back to the stale sender!
-            let snoop = GossipEnvelope::new_retraction(fk, tomb_ep, receiver, scope);
+            // Snoop counter-invalidation: push the authoritative owner's tombstone back to sender.
+            let line_owner = self
+                .directory
+                .get(fk)
+                .map_or(env.origin(), |line| line.owner);
+            let snoop = GossipEnvelope::new_retraction(fk, tomb_ep, line_owner, scope);
             let sender_adv = self.agents[si].tombstones.record(fk, tomb_ep);
             self.agents[si].apply_invalidation(fk, tomb_ep);
             if sender_adv {
                 self.agents[si].queue_retraction(snoop);
                 report.retractions_propagated = report.retractions_propagated.saturating_add(1);
             }
+            return;
+        }
+
+        // 3b. Local-only refuted fact drop (NEVER triggers MESI snoop OwnerRetraction).
+        if self.cfg.enable_trust && self.agents[ri].local_refuted.is_stale(fk, env.epoch) {
+            report.trust_evictions = report.trust_evictions.saturating_add(1);
             return;
         }
 
@@ -1291,6 +1724,7 @@ impl SenseMesh {
                 relay: sender,
                 corroborations,
                 last_tick: tick_u32,
+                locally_verified: false,
             },
             self.cfg.agent_l1_capacity,
         );
@@ -1490,6 +1924,28 @@ impl SenseMesh {
         out
     }
 
+    /// Return resident live foreign slots on `agent` that have not yet been locally verified,
+    /// ordered newest-first so freshly received unverified rumors are audited promptly.
+    pub fn agent_unverified_slots(&self, agent: AgentId) -> Vec<(FactKey, u64, AgentId, Scope)> {
+        let Some(node) = self.agents.get(agent.0 as usize) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for s in node.slots.iter().rev() {
+            if !s.env.mesi_state().is_valid() || s.locally_verified || s.env.origin() == agent {
+                continue;
+            }
+            let fk = s.env.fact_key();
+            if self.cfg.enable_mesi && node.tombstones.is_stale(fk, s.env.epoch) {
+                continue;
+            }
+            if let Some(scope) = s.env.scope() {
+                out.push((fk, s.env.epoch, s.env.origin(), scope));
+            }
+        }
+        out
+    }
+
     /// Return neighbor IDs of `agent`.
     pub fn agent_neighbors(&self, agent: AgentId) -> &[AgentId] {
         self.agents
@@ -1534,6 +1990,7 @@ impl SenseMesh {
             tick: self.tick,
             directory_lines: self.directory.line_count(),
             shared_payloads: self.payloads.records.len(),
+            graph_docs: self.graph.doc_count(),
             total_live_slots,
             total_envelopes_sent: self.total_envelopes_sent,
             total_envelopes_accepted: self.total_envelopes_accepted,
@@ -1541,11 +1998,109 @@ impl SenseMesh {
             total_stale_drops: self.total_stale_drops,
             total_trust_evictions,
             total_ste_updates,
+            total_slander_drops: self.total_slander_drops,
+            total_slander_backfires: self.total_slander_backfires,
+            total_gc_runs: self.total_gc_runs,
             quarantined_peer_links,
             scope_audit: self.scope_audit,
             envelope_bytes: ENVELOPE_BYTES,
             approx_ram_bytes,
             simd_backend: simd::active_simd_backend(),
+        }
+    }
+
+    pub(crate) fn payloads_iter(&self) -> impl Iterator<Item = ((u64, u64), &StoredFact)> {
+        self.payloads.records.iter().map(|(&k, v)| (k, v))
+    }
+
+    pub(crate) fn payloads_len(&self) -> usize {
+        self.payloads.records.len()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_snapshot_parts(
+        cfg: MeshConfig,
+        agents: Vec<AgentNode>,
+        directory: FactDirectory,
+        payload_records: HashMap<(u64, u64), StoredFact>,
+        rng: DeterministicRng,
+        tick: u64,
+        subset_cursor: usize,
+        total_envelopes_sent: u64,
+        total_envelopes_accepted: u64,
+        total_stale_drops: u64,
+        total_slander_drops: u64,
+        total_slander_backfires: u64,
+        total_gc_runs: u64,
+        scope_audit: ScopeAudit,
+    ) -> Self {
+        let mut graph = SharedMicroGraph::new();
+        if cfg.enable_2hop {
+            for (&(fk_u64, ep), fact) in &payload_records {
+                let is_live = directory
+                    .get(FactKey(fk_u64))
+                    .is_none_or(|line| !line.retracted && line.current_epoch == ep);
+                if is_live {
+                    graph.upsert(FactKey(fk_u64), ep, fact.origin, fact.scope, &fact.payload);
+                }
+            }
+        }
+        Self {
+            cfg,
+            agents,
+            directory,
+            payloads: PayloadStore {
+                records: payload_records,
+            },
+            graph,
+            rng,
+            tick,
+            subset_cursor,
+            total_envelopes_sent,
+            total_envelopes_accepted,
+            total_stale_drops,
+            total_slander_drops,
+            total_slander_backfires,
+            total_gc_runs,
+            dead_epochs_since_gc: 0,
+            scope_audit,
+        }
+    }
+}
+
+impl AgentNode {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_snapshot_parts(
+        identity: AgentIdentity,
+        slots: Vec<AgentSlot>,
+        private_entries: Vec<PrivateEntry>,
+        tombstones: TombstoneTable,
+        retraction_outbox: Vec<GossipEnvelope>,
+        neighbors: Vec<AgentId>,
+        trust: TrustController,
+        gossip_cursor: usize,
+        next_private_epoch: u64,
+        eager_local_engine: bool,
+        local_engine_budget_bytes: usize,
+    ) -> Self {
+        let local_engine = if eager_local_engine || !private_entries.is_empty() {
+            Some(Box::new(make_local_sense_engine(local_engine_budget_bytes)))
+        } else {
+            None
+        };
+        Self {
+            identity,
+            slots,
+            private_entries,
+            local_refuted: TombstoneTable::new(tombstones.max_entries()),
+            tombstones,
+            retraction_outbox,
+            neighbors,
+            trust,
+            local_engine,
+            gossip_cursor,
+            next_private_epoch,
+            pending_accusations: Vec::new(),
         }
     }
 }

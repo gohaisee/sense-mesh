@@ -513,9 +513,13 @@ fn deterministic_reproducibility_and_concurrent_rwlock_stress() {
     assert_eq!(run(), run());
 
     // 8-thread concurrent read/write stress under Arc<RwLock<SenseMesh>>
-    let mesh = Arc::new(RwLock::new(build_swarm(32, 4, MeshConfig::default())));
+    let mut base_mesh = build_swarm(32, 4, MeshConfig::default());
     let mut rng = DeterministicRng::new(910);
     let qv = Arc::new(rng.next_unit_vec());
+    base_mesh
+        .write(AgentId(0), FactKey::from_name("mt:seed"), Scope::Public, &qv[..], "seed")
+        .unwrap();
+    let mesh = Arc::new(RwLock::new(base_mesh));
 
     std::thread::scope(|s| {
         for t in 0..8usize {
@@ -717,4 +721,246 @@ fn dynamic_runtime_mode_toggle_switches_mesi_and_trust() {
         .count();
     assert_eq!(stale_mesi, 0);
 }
+
+#[test]
+fn slander_false_accusation_attack_never_quarantines_honest_authors() {
+    let cfg = MeshConfig {
+        coherence_mode: CoherenceMode::DirectoryPush,
+        enable_mesi: true,
+        enable_trust: true,
+        immune_quorum_k: 2,
+        agent_l1_capacity: 64,
+        gossip_fanout: 4,
+        gossip_batch_size: 4,
+        seed: 202699,
+        ..MeshConfig::default()
+    };
+    let mut mesh = build_swarm(200, 5, cfg);
+    let mut rng = DeterministicRng::new(202699);
+
+    let n_healthy = 170usize; // 15% Byzantine = agents 170..200
+    let mut honest_facts = Vec::new();
+    for t in 0..20usize {
+        let author = AgentId((t * 7 % n_healthy) as u32);
+        let fk = FactKey::from_name(&format!("slander:honest:{t}"));
+        let v = rng.next_unit_vec();
+        mesh.write(author, fk, Scope::Public, &v, format!("honest truth {t}"))
+            .unwrap();
+        honest_facts.push((author, fk, v));
+    }
+
+    // Spread honest truth first for 3 ticks and run some causal positive verifications
+    for _ in 0..3 {
+        mesh.tick_gossip();
+    }
+
+    let mut poison_keys = HashSet::new();
+    let poison_base = rng.next_unit_vec();
+    for tick in 0..14u64 {
+        // Every Byzantine liar simultaneously injects fake rumors AND slanders honest authors!
+        for b in n_healthy..200usize {
+            let attacker = AgentId(b as u32);
+            let pfk = FactKey::from_name(&format!("slander:poison:{tick}:{b}"));
+            poison_keys.insert(pfk);
+            let mut pv = poison_base;
+            pv[(tick as usize + b) % KEY_DIM] += 0.05;
+            mesh.inject_byzantine_claim(attacker, pfk, Scope::Public, &pv, "fake claim", 1)
+                .unwrap();
+
+            // Slander an honest author's real fact!
+            let &(honest_author, honest_fk, ref hv) =
+                &honest_facts[(b + tick as usize) % honest_facts.len()];
+            mesh.inject_slander_retraction(
+                attacker,
+                honest_fk,
+                1,
+                honest_author,
+                Scope::Public,
+                hv,
+            )
+            .unwrap();
+        }
+
+        mesh.tick_gossip();
+
+        // Causal verification on 1/3 of healthy agents per tick
+        for h in 0..n_healthy {
+            if !(h as u64 + tick).is_multiple_of(3) {
+                continue;
+            }
+            let aid = AgentId(h as u32);
+            let slots = mesh.agent_live_slots(aid);
+            for (fk, ep, orig, _) in slots.into_iter().take(5) {
+                if orig == aid {
+                    continue;
+                }
+                let is_valid = !poison_keys.contains(&fk);
+                let _ = mesh.report_verification(aid, fk, ep, is_valid);
+            }
+        }
+    }
+
+    // Measure False Quarantine Rate of honest authors across all healthy observers
+    let honest_authors: Vec<AgentId> = honest_facts.iter().map(|x| x.0).collect();
+    let mut total_pairs = 0usize;
+    let mut false_quarantines = 0usize;
+    let thresh = mesh.config().trust.quarantine_peer_thresh;
+    for h in 0..n_healthy {
+        let obs = AgentId(h as u32);
+        for &author in &honest_authors {
+            if obs == author {
+                continue;
+            }
+            total_pairs += 1;
+            if mesh
+                .peer_trust_score(obs, author)
+                .is_some_and(|s| s < thresh)
+            {
+                false_quarantines += 1;
+            }
+        }
+    }
+    let fq_pct = (false_quarantines as f64) * 100.0 / (total_pairs as f64);
+    assert!(
+        fq_pct <= 1.0,
+        "False Quarantine Rate under slander attack too high: {fq_pct:.2}% ({false_quarantines}/{total_pairs})"
+    );
+    let st = mesh.stats();
+    assert!(st.total_slander_drops > 0, "expected slander drops > 0");
+    assert!(
+        st.total_slander_backfires > 0,
+        "expected slander backfires > 0"
+    );
+}
+
+#[test]
+fn soak_50k_ops_gc_keeps_memory_flat_and_preserves_live_facts() {
+    let cfg = MeshConfig {
+        coherence_mode: CoherenceMode::DirectoryPush,
+        enable_2hop: true,
+        agent_l1_capacity: 32,
+        keep_history_epochs: 0,
+        auto_gc_dead_threshold: 200,
+        seed: 50_000,
+        ..MeshConfig::default()
+    };
+    let mut mesh = build_swarm(32, 4, cfg);
+    let mut rng = DeterministicRng::new(50_000);
+
+    // Maintain an active working set of 40 persistent keys that get superseded repeatedly,
+    // plus thousands of ephemeral write+retract cycles (50,000 total operations).
+    let mut active_vecs = Vec::new();
+    let mut active_keys = Vec::new();
+    for i in 0..40usize {
+        let author = AgentId((i % 30) as u32);
+        let fk = FactKey::from_name(&format!("soak:active:{i}"));
+        let v = rng.next_unit_vec();
+        mesh.write(
+            author,
+            fk,
+            Scope::Public,
+            &v,
+            format!("active key {i} bridge_tok_{i} v1"),
+        )
+        .unwrap();
+        active_vecs.push((author, fk, v));
+        active_keys.push(fk);
+    }
+
+    let mut payloads_10k = 0usize;
+    let mut graph_10k = 0usize;
+    let mut ram_10k = 0usize;
+
+    for op in 1..=50_000u64 {
+        match op % 5 {
+            0 => {
+                // Supersede an active key (creates dead epoch)
+                let idx = (op as usize / 5) % active_vecs.len();
+                let (author, fk, v) = active_vecs[idx];
+                mesh.supersede(
+                    author,
+                    fk,
+                    &v,
+                    format!("active key {idx} bridge_tok_{idx} op_{op}"),
+                )
+                .unwrap();
+            }
+            1 => {
+                // Write + immediately retract a brand-new ephemeral key (tests directory & payload GC!)
+                let author = AgentId((op % 30) as u32);
+                let fk = FactKey::from_name(&format!("soak:ephem:{op}"));
+                let v = rng.next_unit_vec();
+                mesh.write(
+                    author,
+                    fk,
+                    Scope::Public,
+                    &v,
+                    format!("ephemeral fact {op} temp_sym_{}", op % 100),
+                )
+                .unwrap();
+                mesh.retract(author, fk).unwrap();
+            }
+            2 => {
+                // Bounded subset gossip tick
+                mesh.tick_gossip_subset(4);
+            }
+            3 => {
+                // Query an active key
+                let idx = (op as usize) % active_vecs.len();
+                let (author, _, v) = active_vecs[idx];
+                let _ = mesh.query_agent(author, &v, 3).unwrap();
+            }
+            _ => {
+                // Byzantine transient injection + supersede cycle
+                let attacker = AgentId(31);
+                let fk = FactKey::from_name(&format!("soak:byz:{op}"));
+                let v = rng.next_unit_vec();
+                mesh.inject_byzantine_claim(attacker, fk, Scope::Public, &v, "transient junk", 1)
+                    .unwrap();
+            }
+        }
+
+        if op == 10_000 {
+            let _ = mesh.gc_stale_epochs(0);
+            let st = mesh.stats();
+            payloads_10k = st.shared_payloads;
+            graph_10k = st.graph_docs;
+            ram_10k = st.approx_ram_bytes;
+        }
+    }
+
+    let gc_final = mesh.gc_stale_epochs(0);
+    let st_50k = mesh.stats();
+
+    assert!(st_50k.total_gc_runs > 10, "auto GC should have run repeatedly");
+    assert!(
+        st_50k.shared_payloads <= payloads_10k.saturating_mul(2) + 64,
+        "PayloadStore grew linearly instead of plateauing: 10k={payloads_10k}, 50k={}",
+        st_50k.shared_payloads
+    );
+    assert!(
+        st_50k.graph_docs <= graph_10k.saturating_mul(2) + 32,
+        "SharedMicroGraph grew linearly: 10k={graph_10k}, 50k={}",
+        st_50k.graph_docs
+    );
+    assert!(
+        st_50k.approx_ram_bytes <= ram_10k.saturating_mul(2) + 65_536,
+        "RAM grew linearly instead of plateauing: 10k={ram_10k}, 50k={} (last gc={gc_final:?})",
+        st_50k.approx_ram_bytes
+    );
+
+    // Zero lost live facts: every single one of the 40 active keys must still be live on its author!
+    for &(author, fk, ref v) in &active_vecs {
+        assert!(
+            mesh.agent_has_live_fact(author, fk).is_some(),
+            "active fact {fk} lost after 50K-op soak GC!"
+        );
+        let hits = mesh.query_agent(author, v, 5).unwrap();
+        assert!(
+            hits.iter().any(|h| h.fact_key == fk),
+            "active fact {fk} not queryable after 50K-op soak GC!"
+        );
+    }
+}
+
 

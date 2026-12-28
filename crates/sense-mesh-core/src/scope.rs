@@ -137,6 +137,12 @@ impl AgentIdentity {
         self
     }
 
+    /// Return any secondary group memberships.
+    #[inline]
+    pub fn extra_groups(&self) -> &[GroupId] {
+        self.extra_groups.as_deref().unwrap_or(&[])
+    }
+
     /// Fail-closed group membership check.
     #[inline]
     pub fn is_member(&self, group: GroupId) -> bool {

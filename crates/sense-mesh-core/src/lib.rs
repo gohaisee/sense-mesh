@@ -17,6 +17,7 @@ mod core_bridge;
 pub mod gossip;
 pub mod mesh;
 pub mod scope;
+pub mod snapshot;
 pub mod trust;
 
 pub use coherence::{CoherenceMode, DirectoryLine, FactDirectory, MesiState, TombstoneTable};
@@ -26,10 +27,11 @@ pub use gossip::{
     score_bit_key_pair,
 };
 pub use mesh::{
-    MeshConfig, MeshError, MeshQueryHit, MeshStats, RetractResult, SenseMesh, TickReport,
+    GcReport, MeshConfig, MeshError, MeshQueryHit, MeshStats, RetractResult, SenseMesh, TickReport,
     WriteResult,
 };
 pub use scope::{AgentId, AgentIdentity, GroupId, Scope, ScopeAudit, ScopePolicy};
+pub use snapshot::{SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotError};
 pub use trust::{
     PeerTrustRecord, TRUST_HIDDEN_DIM, TRUST_IN_DIM, TRUST_KEY_DIM, TRUST_META_DIM, TrustConfig,
     TrustController, TrustVerdict, extract_trust_features,

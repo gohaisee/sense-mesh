@@ -63,6 +63,24 @@ pub struct DirectoryLine {
 }
 
 impl DirectoryLine {
+    pub(crate) fn from_parts(
+        owner: AgentId,
+        scope: Scope,
+        current_epoch: u64,
+        retracted: bool,
+        mut sharers: Vec<AgentId>,
+    ) -> Self {
+        sharers.sort_unstable();
+        sharers.dedup();
+        Self {
+            owner,
+            scope,
+            current_epoch,
+            retracted,
+            sharers,
+        }
+    }
+
     /// Register an agent as holding a shared copy of this line (sorted unique list).
     #[inline]
     pub fn add_sharer(&mut self, agent: AgentId) {
@@ -99,6 +117,45 @@ impl FactDirectory {
     #[inline]
     pub fn line_count(&self) -> usize {
         self.lines.len()
+    }
+
+    /// Iterate over all directory lines (used for deterministic snapshotting).
+    pub fn iter(&self) -> impl Iterator<Item = (FactKey, &DirectoryLine)> {
+        self.lines.iter().map(|(&k, v)| (FactKey(k), v))
+    }
+
+    /// Insert a restored directory line during snapshot load.
+    pub(crate) fn insert_restored(&mut self, key: FactKey, line: DirectoryLine) {
+        self.lines.insert(key.0, line);
+    }
+
+    /// Prune excess retracted lines that have no remaining live/payload references so
+    /// directory RAM stays bounded across long-running workloads.
+    pub fn prune_retracted<F>(&mut self, retain_retracted: usize, has_payload: F) -> usize
+    where
+        F: Fn(FactKey) -> bool,
+    {
+        let mut retracted_keys: Vec<(u64, u64)> = self
+            .lines
+            .iter()
+            .filter(|&(&k, l)| l.retracted && l.sharers.is_empty() && !has_payload(FactKey(k)))
+            .map(|(&k, l)| (l.current_epoch, k))
+            .collect();
+        if retracted_keys.len() <= retain_retracted {
+            return 0;
+        }
+        retracted_keys.sort_unstable();
+        let remove_n = retracted_keys.len() - retain_retracted;
+        let mut removed = 0usize;
+        for &(_, k) in retracted_keys.iter().take(remove_n) {
+            if self.lines.remove(&k).is_some() {
+                removed += 1;
+            }
+        }
+        if self.lines.capacity() > self.lines.len().saturating_mul(4).saturating_add(256) {
+            self.lines.shrink_to_fit();
+        }
+        removed
     }
 
     /// Register a new write (or owner update) and return `(new_epoch, previous_sharers_to_invalidate)`.
@@ -255,6 +312,15 @@ impl TombstoneTable {
 
     pub fn approx_bytes(&self) -> usize {
         self.entries.capacity() * 20
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (FactKey, u64)> + '_ {
+        self.entries.iter().map(|(&k, &e)| (FactKey(k), e))
+    }
+
+    #[inline]
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
     }
 }
 

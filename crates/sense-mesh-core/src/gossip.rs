@@ -20,6 +20,7 @@ pub const BIT_KEY_BYTES: usize = 16;
 const FLAG_RETRACTION: u8 = 0x10;
 const FLAG_SUPERSEDE: u8 = 0x20;
 const FLAG_CORROBORATED: u8 = 0x40;
+const FLAG_PEER_IMMUNE: u8 = 0x80;
 
 /// Logical 64-bit fact identifier (maps to one cache line in the MESI coherence directory).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -106,24 +107,12 @@ impl GossipEnvelope {
         }
     }
 
-    /// Build a 40-byte MESI retraction (invalidation) envelope.
+    /// Build a 40-byte authoritative owner MESI retraction envelope.
     pub fn new_retraction(
         fact_key: FactKey,
         epoch: u64,
         origin: AgentId,
         scope: Scope,
-    ) -> Self {
-        Self::new_retraction_with_key(fact_key, epoch, origin, scope, [0u8; BIT_KEY_BYTES])
-    }
-
-    /// Build a 40-byte MESI retraction carrying the refuted 16-byte 1.58-bit `BitPointer`
-    /// signature (zero extra wire bytes) so peers can update local STE immune filters causally.
-    pub fn new_retraction_with_key(
-        fact_key: FactKey,
-        epoch: u64,
-        origin: AgentId,
-        scope: Scope,
-        bit_key: [u8; BIT_KEY_BYTES],
     ) -> Self {
         let (scope_tag, group_id) = scope.to_wire();
         let meta = (scope_tag & 0x03)
@@ -132,8 +121,36 @@ impl GossipEnvelope {
         Self {
             fact_key: fact_key.0,
             epoch,
-            bit_key,
+            bit_key: [0u8; BIT_KEY_BYTES],
             origin: origin.0,
+            group_id,
+            meta,
+            hop_count: 0,
+        }
+    }
+
+    /// Build a 40-byte peer immune retraction complaint against `accused_origin`, carrying the
+    /// refuted 16-byte 1.58-bit `BitPointer` signature (zero extra wire bytes).
+    ///
+    /// Tagged with `FLAG_PEER_IMMUNE` so receivers enforce reporter-trust weighting,
+    /// quorum (`K >= 2`), and slander backfire rather than treating it as an owner retraction.
+    pub fn new_peer_immune_retraction(
+        fact_key: FactKey,
+        epoch: u64,
+        accused_origin: AgentId,
+        scope: Scope,
+        bit_key: [u8; BIT_KEY_BYTES],
+    ) -> Self {
+        let (scope_tag, group_id) = scope.to_wire();
+        let meta = (scope_tag & 0x03)
+            | (((MesiState::Invalid as u8) & 0x03) << 2)
+            | FLAG_RETRACTION
+            | FLAG_PEER_IMMUNE;
+        Self {
+            fact_key: fact_key.0,
+            epoch,
+            bit_key,
+            origin: accused_origin.0,
             group_id,
             meta,
             hop_count: 0,
@@ -169,6 +186,16 @@ impl GossipEnvelope {
     #[inline]
     pub const fn is_retraction(&self) -> bool {
         (self.meta & FLAG_RETRACTION) != 0
+    }
+
+    #[inline]
+    pub const fn is_peer_immune_retraction(&self) -> bool {
+        (self.meta & (FLAG_RETRACTION | FLAG_PEER_IMMUNE)) == (FLAG_RETRACTION | FLAG_PEER_IMMUNE)
+    }
+
+    #[inline]
+    pub const fn is_owner_retraction(&self) -> bool {
+        self.is_retraction() && !self.is_peer_immune_retraction()
     }
 
     #[inline]
@@ -321,6 +348,16 @@ impl DeterministicRng {
         Self {
             state: seed ^ 0x9E37_79B9_7F4A_7C15,
         }
+    }
+
+    #[inline]
+    pub const fn from_raw_state(state: u64) -> Self {
+        Self { state }
+    }
+
+    #[inline]
+    pub const fn raw_state(&self) -> u64 {
+        self.state
     }
 
     #[inline]

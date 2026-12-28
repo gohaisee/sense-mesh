@@ -45,10 +45,10 @@ impl Default for TrustConfig {
             enabled: true,
             accept_thresh: 0.48,
             quarantine_peer_thresh: 0.42,
-            lr: 0.28,
-            anchor_decay: 0.003,
+            lr: 0.38,
+            anchor_decay: 0.002,
             grad_clip: 1.5,
-            w_max: 1.5,
+            w_max: 1.8,
             max_peers: 256,
         }
     }
@@ -97,6 +97,21 @@ impl PeerTrustRecord {
             (u32::from(self.bad_count) as f32) / (tot as f32)
         }
     }
+}
+
+/// Plain snapshot view of a [`TrustController`]'s learned 1.58-bit STE weights.
+pub(crate) struct TrustWeightsSnapshot {
+    pub(crate) wk_t: [i8; TRUST_KEY_DIM],
+    pub(crate) w1_t: [i8; TRUST_HIDDEN_DIM * TRUST_KEY_DIM],
+    pub(crate) w2_t: [i8; TRUST_HIDDEN_DIM],
+    pub(crate) wm_t: [i8; TRUST_META_DIM],
+    pub(crate) scales: [f32; 4],
+    pub(crate) b1: [f32; TRUST_HIDDEN_DIM],
+    pub(crate) biases: [f32; 2],
+    pub(crate) wk_lat: [f32; TRUST_KEY_DIM],
+    pub(crate) w1_lat: [f32; TRUST_HIDDEN_DIM * TRUST_KEY_DIM],
+    pub(crate) w2_lat: [f32; TRUST_HIDDEN_DIM],
+    pub(crate) wm_lat: [f32; TRUST_META_DIM],
 }
 
 /// Decision returned by [`TrustController::evaluate_envelope`].
@@ -150,8 +165,8 @@ pub fn extract_trust_features(
         let p_hi = (bit_key[i] >> 4).count_ones() as i32;
         let n_lo = (bit_key[i + 8] & 0x0F).count_ones() as i32;
         let n_hi = (bit_key[i + 8] >> 4).count_ones() as i32;
-        kf[i * 2] = ((p_lo - n_lo) as f32) / 4.0;
-        kf[i * 2 + 1] = ((p_hi - n_hi) as f32) / 4.0;
+        kf[i * 2] = ((p_lo - n_lo) as f32) / 2.0;
+        kf[i * 2 + 1] = ((p_hi - n_hi) as f32) / 2.0;
     }
 
     let mut mf = [0.0f32; TRUST_META_DIM];
@@ -276,6 +291,54 @@ impl TrustController {
             .iter()
             .find(|r| r.peer == peer)
             .map_or(2.0 / 3.0, PeerTrustRecord::score)
+    }
+
+    /// Look up how many positive verifications `peer` has accumulated locally.
+    #[inline]
+    pub fn peer_ok_count(&self, peer: AgentId) -> u16 {
+        self.peers
+            .iter()
+            .find(|r| r.peer == peer)
+            .map_or(0, |r| r.ok_count)
+    }
+
+    /// Look up how many causal refutations/penalties `peer` has accumulated locally.
+    #[inline]
+    pub fn peer_bad_count(&self, peer: AgentId) -> u16 {
+        self.peers
+            .iter()
+            .find(|r| r.peer == peer)
+            .map_or(0, |r| r.bad_count)
+    }
+
+    /// Apply a slander backfire penalty against a peer that sent a false accusation against
+    /// a locally verified or owned fact.
+    pub fn record_slander_penalty(&mut self, slanderer: AgentId, tick: u32) {
+        if !self.cfg.enabled {
+            return;
+        }
+        let rec = self.peer_entry_mut(slanderer, tick);
+        rec.bad_count = rec.bad_count.saturating_add(2);
+    }
+
+    /// Apply a single peer-only negative reputation mark (used for zero-key slander
+    /// counter-complaints so STE key-cluster weights are never polluted by honest bit keys).
+    pub fn record_peer_only_blame(&mut self, peer: AgentId, tick: u32) {
+        if !self.cfg.enabled {
+            return;
+        }
+        let rec = self.peer_entry_mut(peer, tick);
+        rec.bad_count = rec.bad_count.saturating_add(1);
+    }
+
+    /// Self-heal a peer's reputation when this agent independently verifies the peer's own
+    /// fact as valid (`is_valid == true`), clearing up to one prior unverified slander mark.
+    pub fn heal_verified_origin(&mut self, origin: AgentId, tick: u32) {
+        if !self.cfg.enabled {
+            return;
+        }
+        let rec = self.peer_entry_mut(origin, tick);
+        rec.bad_count = rec.bad_count.saturating_sub(1);
     }
 
     /// Number of peers currently below the hard quarantine threshold.
@@ -464,14 +527,9 @@ impl TrustController {
                 rec.bad_count = rec.bad_count.saturating_add(1);
             }
         }
-        // Only reinforce positive relays; never falsely quarantine an innocent forwarding relay.
-        if is_valid
-            && let Some(relay_id) = relay
-            && relay_id != origin
-        {
-            let rec = self.peer_entry_mut(relay_id, tick);
-            rec.ok_count = rec.ok_count.saturating_add(1);
-        }
+        // Only the authoring `origin` earns positive reputation; merely relaying another agent's
+        // valid fact does not grant `ok_count`, preventing Byzantine relays from farming trust.
+        let _ = relay;
 
         let (origin_trust, origin_bad_ratio) = self
             .peers
@@ -491,7 +549,16 @@ impl TrustController {
             !is_valid,
         );
         let target = if is_valid { 1.0 } else { 0.0 };
-        self.ste_micro_step(&kf, &mf, target, weight.clamp(0.1, 3.0));
+        // Asymmetric STE update: only train the key-cluster inhibitor when we have seen at least
+        // one negative refutation (prevents positive-only streams from polarizing orthogonal topics!).
+        if !is_valid || self.total_ste_updates > 0 {
+            let eff_w = if is_valid {
+                (weight * 0.20).clamp(0.05, 0.5)
+            } else {
+                weight.clamp(0.1, 3.0)
+            };
+            self.ste_micro_step(&kf, &mf, target, eff_w);
+        }
     }
 
     /// Zero-allocation online 1.58-bit Straight-Through Estimator (STE) micro-step.
@@ -618,6 +685,94 @@ impl TrustController {
     pub fn approx_bytes(&self) -> usize {
         core::mem::size_of::<Self>()
             + self.peers.capacity() * core::mem::size_of::<PeerTrustRecord>()
+    }
+
+    pub(crate) fn config(&self) -> TrustConfig {
+        self.cfg
+    }
+
+    pub(crate) fn peers_slice(&self) -> &[PeerTrustRecord] {
+        &self.peers
+    }
+
+    pub(crate) fn raw_weights(&self) -> TrustWeightsSnapshot {
+        TrustWeightsSnapshot {
+            wk_t: self.wk_t,
+            w1_t: self.w1_t,
+            w2_t: self.w2_t,
+            wm_t: self.wm_t,
+            scales: [self.g_key, self.g1, self.g2, self.g_meta],
+            b1: self.b1,
+            biases: [self.b_key, self.b2],
+            wk_lat: self.wk_lat,
+            w1_lat: self.w1_lat,
+            w2_lat: self.w2_lat,
+            wm_lat: self.wm_lat,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_restored(
+        cfg: TrustConfig,
+        wk_t: [i8; TRUST_KEY_DIM],
+        w1_t: [i8; TRUST_HIDDEN_DIM * TRUST_KEY_DIM],
+        w2_t: [i8; TRUST_HIDDEN_DIM],
+        wm_t: [i8; TRUST_META_DIM],
+        scales: [f32; 4],
+        b1: [f32; TRUST_HIDDEN_DIM],
+        biases: [f32; 2],
+        wk_lat: [f32; TRUST_KEY_DIM],
+        w1_lat: [f32; TRUST_HIDDEN_DIM * TRUST_KEY_DIM],
+        w2_lat: [f32; TRUST_HIDDEN_DIM],
+        wm_lat: [f32; TRUST_META_DIM],
+        peers: Vec<PeerTrustRecord>,
+        total_ste_updates: u64,
+        total_evicted: u64,
+        total_accepted: u64,
+    ) -> Option<Self> {
+        let all_ternary = wk_t
+            .iter()
+            .chain(w1_t.iter())
+            .chain(w2_t.iter())
+            .chain(wm_t.iter())
+            .all(|&w| (-1..=1).contains(&w));
+        if !all_ternary {
+            return None;
+        }
+        let all_finite = scales
+            .iter()
+            .chain(b1.iter())
+            .chain(biases.iter())
+            .chain(wk_lat.iter())
+            .chain(w1_lat.iter())
+            .chain(w2_lat.iter())
+            .chain(wm_lat.iter())
+            .all(|f| f.is_finite());
+        if !all_finite {
+            return None;
+        }
+        Some(Self {
+            cfg,
+            wk_t,
+            w1_t,
+            w2_t,
+            g_key: scales[0],
+            g1: scales[1],
+            g2: scales[2],
+            b_key: biases[0],
+            b1,
+            b2: biases[1],
+            wk_lat,
+            w1_lat,
+            w2_lat,
+            wm_t,
+            wm_lat,
+            g_meta: scales[3],
+            peers,
+            total_ste_updates,
+            total_evicted,
+            total_accepted,
+        })
     }
 }
 
