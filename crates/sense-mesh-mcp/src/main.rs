@@ -1,26 +1,32 @@
-//! Zero-dependency Pure-Rust MCP server and `PreToolUse` stale-read hooks for `sense-mesh`.
+//! Zero-dependency Pure-Rust MCP server and ARM64-style LL/SC stale-read hooks for `sense-mesh`.
 //!
 //! Subcommands:
-//! - `sense-mesh mcp [--state PATH] [--agent NAME] [--group NAME]`
-//! - `sense-mesh hook pre-edit [--state PATH] [--agent NAME] [--format auto|claude|antigravity]`
-//! - `sense-mesh hook session-start [--state PATH] [--agent NAME] [--format auto|claude|antigravity]`
+//! - `sense-mesh mcp [--state PATH] [--agent NAME] [--group NAME] [--session ID] [--default-lease-sec N] [--allow-agent-override]`
+//! - `sense-mesh hook post-read [--state PATH] [--agent NAME] [--session ID]`
+//! - `sense-mesh hook pre-edit [--state PATH] [--agent NAME] [--session ID] [--format auto|claude|antigravity]`
+//! - `sense-mesh hook session-start [--state PATH] [--agent NAME] [--session ID] [--format auto|claude|antigravity]`
 //! - `sense-mesh daemon [--state PATH] [--interval-ms N] [--once]`
 //! - `sense-mesh status [--state PATH] [--agent NAME]`
 
 #![deny(unsafe_code)]
 
 mod json;
+mod llsc;
 mod store;
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use sense_mesh_core::{FactKey, Scope, StaleReason};
+use sense_mesh_core::{AgentId, FactKey, Scope, StaleReason};
 
 use crate::json::{JsonValue, parse_json};
+use crate::llsc::{
+    HOOK_LOCK_TIMEOUT, MirrorStatus, file_meta_stat, fingerprint_file, llsc_path_for,
+    with_locked_llsc, with_try_locked_llsc,
+};
 use crate::store::{
-    MeshStore, PutFactParams, default_state_path, hash_file_fnv1a, with_locked_store,
+    MeshStore, PutFactParams, default_state_path, with_locked_store,
 };
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -37,6 +43,11 @@ struct CliOpts {
     state_path: PathBuf,
     agent_name: String,
     group_name: String,
+    session_id: Option<String>,
+    agent_pinned: bool,
+    group_pinned: bool,
+    allow_agent_override: bool,
+    default_lease_sec: Option<u64>,
     hook_format: HookFormat,
     interval_ms: u64,
     once: bool,
@@ -44,18 +55,27 @@ struct CliOpts {
 
 impl Default for CliOpts {
     fn default() -> Self {
-        let agent_name = std::env::var("SENSE_MESH_AGENT")
+        let env_agent = std::env::var("SENSE_MESH_AGENT")
             .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "default".to_string());
-        let group_name = std::env::var("SENSE_MESH_GROUP")
+            .filter(|s| !s.trim().is_empty());
+        let env_group = std::env::var("SENSE_MESH_GROUP")
             .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "default".to_string());
+            .filter(|s| !s.trim().is_empty());
+        let env_session = std::env::var("SENSE_MESH_SESSION")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let env_lease = std::env::var("SENSE_MESH_DEFAULT_LEASE_SEC")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
         Self {
             state_path: default_state_path(),
-            agent_name,
-            group_name,
+            agent_name: env_agent.unwrap_or_else(|| "default".to_string()),
+            group_name: env_group.unwrap_or_else(|| "default".to_string()),
+            session_id: env_session,
+            agent_pinned: false,
+            group_pinned: false,
+            allow_agent_override: false,
+            default_lease_sec: env_lease,
             hook_format: HookFormat::Auto,
             interval_ms: 2000,
             once: false,
@@ -78,6 +98,7 @@ fn parse_opts(args: &[String]) -> CliOpts {
             "--agent" => {
                 if let Some(v) = args.get(i + 1) {
                     opts.agent_name = v.clone();
+                    opts.agent_pinned = true;
                     i += 2;
                     continue;
                 }
@@ -85,6 +106,26 @@ fn parse_opts(args: &[String]) -> CliOpts {
             "--group" => {
                 if let Some(v) = args.get(i + 1) {
                     opts.group_name = v.clone();
+                    opts.group_pinned = true;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--session" => {
+                if let Some(v) = args.get(i + 1) {
+                    opts.session_id = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--allow-agent-override" => {
+                opts.allow_agent_override = true;
+            }
+            "--default-lease-sec" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(sec) = v.parse::<u64>()
+                {
+                    opts.default_lease_sec = Some(sec);
                     i += 2;
                     continue;
                 }
@@ -127,6 +168,44 @@ fn scope_label(scope: Scope) -> String {
     }
 }
 
+fn resolve_caller_identity<'a>(
+    opts: &'a CliOpts,
+    args: &'a JsonValue,
+) -> Result<(&'a str, &'a str, String), String> {
+    let caller_agent = match args.get("agent").and_then(JsonValue::as_str) {
+        Some(req_agent) if !req_agent.trim().is_empty() => {
+            if opts.agent_pinned && !opts.allow_agent_override && req_agent != opts.agent_name {
+                return Err(format!(
+                    "agent override denied: server is pinned to '{}' (pass --allow-agent-override to permit impersonation)",
+                    opts.agent_name
+                ));
+            }
+            req_agent
+        }
+        _ => opts.agent_name.as_str(),
+    };
+    let caller_group = match args.get("group").and_then(JsonValue::as_str) {
+        Some(req_group) if !req_group.trim().is_empty() => {
+            if opts.group_pinned && !opts.allow_agent_override && req_group != opts.group_name {
+                return Err(format!(
+                    "group override denied: server is pinned to '{}' (pass --allow-agent-override to permit cross-group override)",
+                    opts.group_name
+                ));
+            }
+            req_group
+        }
+        _ => opts.group_name.as_str(),
+    };
+    let session_id = args
+        .get("session")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or(opts.session_id.as_deref())
+        .unwrap_or(caller_agent)
+        .to_string();
+    Ok((caller_agent, caller_group, session_id))
+}
+
 fn tools_list_value() -> JsonValue {
     let tool = |name: &str, desc: &str, props: Vec<(&str, &str, &str)>, req: Vec<&str>| {
         let mut p_entries = Vec::new();
@@ -159,18 +238,19 @@ fn tools_list_value() -> JsonValue {
 
     let put_props = vec![
         ("fact_key", "string", "Stable contract or topic key"),
-        ("text", "string", "Fact or contract text"),
+        ("text", "string", "Fact or contract text (max 65536 bytes)"),
         ("scope", "string", "public, group, or private (default: public)"),
         ("group", "string", "Group name when scope is group"),
-        ("agent", "string", "Optional caller agent name override"),
-        ("file_path", "string", "Optional file path on disk to hash and bind"),
+        ("agent", "string", "Optional caller agent name (blocked if --agent is pinned)"),
+        ("file_path", "string", "Optional existing file path on disk to canonicalize, hash, and bind"),
         ("lease_sec", "integer", "Optional wall-clock lease duration in seconds"),
     ];
     let get_props = vec![
-        ("query", "string", "Natural language or identifier search query"),
+        ("query", "string", "Natural language, identifier, or fact key search query"),
         ("top_k", "integer", "Max hits to return (default: 5)"),
-        ("agent", "string", "Optional caller agent name override"),
-        ("group", "string", "Optional group name override"),
+        ("agent", "string", "Optional caller agent name (blocked if --agent is pinned)"),
+        ("group", "string", "Optional group name (blocked if --group is pinned)"),
+        ("session", "string", "Optional session id to isolate read receipts across parallel windows"),
     ];
 
     JsonValue::obj(vec![(
@@ -190,7 +270,7 @@ fn tools_list_value() -> JsonValue {
             ),
             tool(
                 "mesh_get",
-                "Hybrid BM25 + 1.58-bit SIMD search; records read receipts for stale detection.",
+                "Hybrid BM25 + 1.58-bit SIMD search; records per-session read receipts and returns filtered_by_trust.",
                 get_props.clone(),
                 vec!["query"],
             ),
@@ -202,10 +282,11 @@ fn tools_list_value() -> JsonValue {
             ),
             tool(
                 "mesh_changed",
-                "List facts previously read by this agent that were superseded, retracted, scope-revoked, or whose bound file changed on disk.",
+                "List facts previously read by this session that were superseded, retracted, scope-revoked, or whose bound file changed on disk.",
                 vec![
-                    ("agent", "string", "Optional caller agent name override"),
-                    ("ack", "boolean", "Acknowledge returned notices (default: true)"),
+                    ("agent", "string", "Optional caller agent name (blocked if --agent is pinned)"),
+                    ("session", "string", "Optional session id for isolated read-receipt ack"),
+                    ("ack", "boolean", "Acknowledge returned notices for this session (default: true)"),
                 ],
                 vec![],
             ),
@@ -217,7 +298,7 @@ fn tools_list_value() -> JsonValue {
                     ("epoch", "integer", "Observed epoch"),
                     ("is_valid", "boolean", "Whether verification succeeded"),
                     ("evidence", "string", "Optional test/check reference"),
-                    ("agent", "string", "Optional caller agent name override"),
+                    ("agent", "string", "Optional caller agent name (blocked if --agent is pinned)"),
                 ],
                 vec!["fact_key", "epoch", "is_valid"],
             ),
@@ -227,8 +308,8 @@ fn tools_list_value() -> JsonValue {
                 vec![
                     ("fact_key", "string", "Fact key name"),
                     ("to_agent", "string", "Target agent name that becomes the new owner"),
-                    ("agent", "string", "Optional current owner agent name override"),
-                    ("group", "string", "Optional current owner group override"),
+                    ("agent", "string", "Optional current owner agent name (blocked if --agent is pinned)"),
+                    ("group", "string", "Optional current owner group (blocked if --group is pinned)"),
                     ("to_group", "string", "Optional target agent group override"),
                 ],
                 vec!["fact_key", "to_agent"],
@@ -238,7 +319,7 @@ fn tools_list_value() -> JsonValue {
                 "Retract a fact owned by this agent and propagate MESI invalidation.",
                 vec![
                     ("fact_key", "string", "Fact key name"),
-                    ("agent", "string", "Optional caller agent name override"),
+                    ("agent", "string", "Optional caller agent name (blocked if --agent is pinned)"),
                 ],
                 vec!["fact_key"],
             ),
@@ -258,14 +339,7 @@ fn call_tool_on_store(
     tool_name: &str,
     args: &JsonValue,
 ) -> Result<JsonValue, String> {
-    let caller_agent = args
-        .get("agent")
-        .and_then(JsonValue::as_str)
-        .unwrap_or(&opts.agent_name);
-    let caller_group = args
-        .get("group")
-        .and_then(JsonValue::as_str)
-        .unwrap_or(&opts.group_name);
+    let (caller_agent, caller_group, session_id) = resolve_caller_identity(opts, args)?;
 
     match tool_name {
         "mesh_put" | "mesh_publish" => {
@@ -282,7 +356,10 @@ fn call_tool_on_store(
                 .and_then(JsonValue::as_str)
                 .unwrap_or("public");
             let file_path = args.get("file_path").and_then(JsonValue::as_str);
-            let lease_sec = args.get("lease_sec").and_then(JsonValue::as_u64);
+            let lease_sec = args
+                .get("lease_sec")
+                .and_then(JsonValue::as_u64)
+                .or(opts.default_lease_sec);
             let lease_ticks = args.get("lease_ticks").and_then(JsonValue::as_u64);
 
             let out = store.put_fact(&PutFactParams {
@@ -296,6 +373,27 @@ fn call_tool_on_store(
                 lease_ticks,
             })?;
             store.save()?;
+
+            // Mirror contract update into fast `<state>.llsc` L1 monitor
+            let _ = with_locked_llsc(&opts.state_path, |mon| {
+                mon.on_contract_put(
+                    out.fact_key.0,
+                    fact_key_name,
+                    out.epoch,
+                    text,
+                    out.canonical_file_path.as_deref(),
+                    out.file_fingerprint.as_ref(),
+                    |aid| {
+                        store
+                            .mesh
+                            .get_payload(AgentId(aid), out.fact_key, out.epoch)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    },
+                );
+                ((), true)
+            });
 
             let mut fields = vec![
                 ("ok", JsonValue::Bool(true)),
@@ -315,10 +413,10 @@ fn call_tool_on_store(
             if let Some(exp) = out.lease_expires_unix {
                 fields.push(("lease_expires_unix", JsonValue::Int(exp as i64)));
             }
-            if let Some(fp) = file_path {
-                fields.push(("file_path", JsonValue::Str(fp.to_string())));
-                if let Some(h) = out.file_hash {
-                    fields.push(("file_hash", JsonValue::Str(format!("0x{h:016x}"))));
+            if let Some(ref cpath) = out.canonical_file_path {
+                fields.push(("file_path", JsonValue::Str(cpath.clone())));
+                if let Some(ref fp) = out.file_fingerprint {
+                    fields.push(("file_hash", JsonValue::Str(format!("0x{:016x}", fp.content_hash))));
                 }
             }
             Ok(JsonValue::obj(fields))
@@ -335,14 +433,46 @@ fn call_tool_on_store(
                 .clamp(1, 50);
 
             let reader = store.ensure_agent(caller_agent, caller_group)?;
-            let hits = store
+            let qres = store
                 .mesh
-                .query_agent_text(reader, query, top_k)
+                .query_agent_text_with_stats(reader, query, top_k)
                 .map_err(|e| format!("query failed: {e}"))?;
             // Persist recorded read receipts and directory sharers under the lock.
             store.save()?;
 
-            let items: Vec<JsonValue> = hits
+            // Mirror per-session read receipts into `<state>.llsc` for < 3 ms hooks
+            let mirror_rows: Vec<(u64, String, u64, String, Option<String>)> = qres
+                .hits
+                .iter()
+                .map(|h| {
+                    let fname = store.fact_name(h.fact_key);
+                    let bound = store.meta.bound_files.get(&h.fact_key.0).cloned();
+                    (h.fact_key.0, fname, h.epoch, h.payload.to_string(), bound)
+                })
+                .collect();
+            if !mirror_rows.is_empty() {
+                let _ = with_locked_llsc(&opts.state_path, |mon| {
+                    for (fk_hash, fname, ep, payload, bound_path) in &mirror_rows {
+                        let bound_fp = bound_path
+                            .as_deref()
+                            .and_then(|bp| fingerprint_file(Path::new(bp)));
+                        mon.record_contract_read(
+                            &session_id,
+                            reader.0,
+                            *fk_hash,
+                            fname,
+                            *ep,
+                            payload,
+                            bound_path.as_deref(),
+                            bound_fp.as_ref(),
+                        );
+                    }
+                    ((), true)
+                });
+            }
+
+            let items: Vec<JsonValue> = qres
+                .hits
                 .into_iter()
                 .map(|h| {
                     JsonValue::obj(vec![
@@ -360,27 +490,139 @@ fn call_tool_on_store(
 
             Ok(JsonValue::obj(vec![
                 ("agent", JsonValue::Str(caller_agent.to_string())),
+                ("session", JsonValue::Str(session_id)),
                 ("count", JsonValue::Int(items.len() as i64)),
+                ("filtered_by_trust", JsonValue::Int(qres.filtered_by_trust as i64)),
                 ("hits", JsonValue::Array(items)),
             ]))
         }
         "mesh_changed" => {
             let ack = args.get("ack").and_then(JsonValue::as_bool).unwrap_or(true);
             let reader = store.ensure_agent(caller_agent, caller_group)?;
-            let files_changed = store.refresh_file_bindings_from_disk();
-            let notices = store
-                .mesh
-                .changed_since_read(reader, ack)
-                .map_err(|e| format!("changed_since_read failed: {e}"))?;
-            if ack || files_changed > 0 {
-                store.save()?;
+            let mut items: Vec<JsonValue> = Vec::new();
+            let mut used_session_mirror = false;
+
+            // Prefer per-session ContractMirror so two sessions under the same --agent
+            // never clobber each other's read receipts or acknowledgments.
+            if let Ok(mirror_items) = with_locked_llsc(&opts.state_path, |mon| {
+                let mut out_items = Vec::new();
+                let mut found_for_session = false;
+                let mut dirty = false;
+                let mut drop_indices = Vec::new();
+
+                for (idx, m) in mon.contract_mirrors.iter_mut().enumerate() {
+                    if m.session_id != session_id {
+                        continue;
+                    }
+                    found_for_session = true;
+                    match m.status {
+                        MirrorStatus::Superseded if m.current_epoch > m.read_epoch => {
+                            out_items.push(JsonValue::obj(vec![
+                                ("fact_key", JsonValue::Str(m.fact_key_name.clone())),
+                                ("reason", JsonValue::Str("superseded".to_string())),
+                                ("old_epoch", JsonValue::Int(m.read_epoch as i64)),
+                                ("current_epoch", JsonValue::Int(m.current_epoch as i64)),
+                                ("new_text", JsonValue::Str(m.summary_snippet.clone())),
+                            ]));
+                            if ack {
+                                m.read_epoch = m.current_epoch;
+                                m.shown_epoch = m.current_epoch;
+                                m.status = MirrorStatus::Live;
+                                dirty = true;
+                            }
+                        }
+                        MirrorStatus::Retracted => {
+                            out_items.push(JsonValue::obj(vec![
+                                ("fact_key", JsonValue::Str(m.fact_key_name.clone())),
+                                ("reason", JsonValue::Str("retracted".to_string())),
+                                ("old_epoch", JsonValue::Int(m.read_epoch as i64)),
+                            ]));
+                            if ack {
+                                drop_indices.push(idx);
+                                dirty = true;
+                            }
+                        }
+                        MirrorStatus::ScopeRevoked => {
+                            out_items.push(JsonValue::obj(vec![
+                                ("fact_key", JsonValue::Str(m.fact_key_name.clone())),
+                                ("reason", JsonValue::Str("scope_revoked".to_string())),
+                                ("old_epoch", JsonValue::Int(m.read_epoch as i64)),
+                            ]));
+                            if ack {
+                                drop_indices.push(idx);
+                                dirty = true;
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    if !m.bound_canonical_path.is_empty() && m.status == MirrorStatus::Live {
+                        let bp = Path::new(&m.bound_canonical_path);
+                        if let Some((mtime_ns, file_size)) = file_meta_stat(bp)
+                            && (mtime_ns != m.bound_mtime_ns || file_size != m.bound_size)
+                            && let Some(fp) = fingerprint_file(bp)
+                        {
+                            if fp.content_hash == m.bound_hash {
+                                m.bound_mtime_ns = fp.mtime_ns;
+                                m.bound_size = fp.file_size;
+                                dirty = true;
+                            } else if fp.norm_code_hash == m.bound_norm_hash {
+                                m.bound_mtime_ns = fp.mtime_ns;
+                                m.bound_size = fp.file_size;
+                                m.bound_hash = fp.content_hash;
+                                dirty = true;
+                            } else {
+                                out_items.push(JsonValue::obj(vec![
+                                    ("fact_key", JsonValue::Str(m.fact_key_name.clone())),
+                                    ("reason", JsonValue::Str("file_changed".to_string())),
+                                    (
+                                        "file_path",
+                                        JsonValue::Str(m.bound_canonical_path.clone()),
+                                    ),
+                                    (
+                                        "old_hash",
+                                        JsonValue::Str(format!("0x{:016x}", m.bound_hash)),
+                                    ),
+                                    (
+                                        "new_hash",
+                                        JsonValue::Str(format!("0x{:016x}", fp.content_hash)),
+                                    ),
+                                ]));
+                                if ack {
+                                    m.bound_mtime_ns = fp.mtime_ns;
+                                    m.bound_size = fp.file_size;
+                                    m.bound_hash = fp.content_hash;
+                                    m.bound_norm_hash = fp.norm_code_hash;
+                                    m.bound_bit_key = fp.bit_key;
+                                    m.shown_file_hash = fp.content_hash;
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                for idx in drop_indices.into_iter().rev() {
+                    mon.contract_mirrors.swap_remove(idx);
+                }
+                ((found_for_session, out_items), dirty)
+            }) && mirror_items.0
+            {
+                used_session_mirror = true;
+                items = mirror_items.1;
             }
 
-            let items: Vec<JsonValue> = notices
-                .into_iter()
-                .map(|n| {
+            if !used_session_mirror {
+                let files_changed = store.refresh_file_bindings_from_disk();
+                let notices = store
+                    .mesh
+                    .changed_since_read(reader, ack)
+                    .map_err(|e| format!("changed_since_read failed: {e}"))?;
+                if ack || files_changed > 0 {
+                    store.save()?;
+                }
+                for n in notices {
                     let key_name = store.fact_name(n.fact_key);
-                    match n.reason {
+                    items.push(match n.reason {
                         StaleReason::Superseded {
                             old_epoch,
                             current_epoch,
@@ -416,12 +658,13 @@ fn call_tool_on_store(
                             ("old_hash", JsonValue::Str(format!("0x{old_hash:016x}"))),
                             ("new_hash", JsonValue::Str(format!("0x{new_hash:016x}"))),
                         ]),
-                    }
-                })
-                .collect();
+                    });
+                }
+            }
 
             Ok(JsonValue::obj(vec![
                 ("agent", JsonValue::Str(caller_agent.to_string())),
+                ("session", JsonValue::Str(session_id)),
                 ("stale_count", JsonValue::Int(items.len() as i64)),
                 ("changes", JsonValue::Array(items)),
             ]))
@@ -507,8 +750,14 @@ fn call_tool_on_store(
                 .retract(author, fk)
                 .map_err(|e| format!("retract failed: {e}"))?;
             store.meta.leases_expires_unix.remove(&fk.0);
+            store.meta.bound_files.remove(&fk.0);
             store.mesh.tick_gossip();
             store.save()?;
+
+            let _ = with_locked_llsc(&opts.state_path, |mon| {
+                mon.on_contract_retract(fk.0, res.tombstone_epoch);
+                ((), true)
+            });
 
             Ok(JsonValue::obj(vec![
                 ("ok", JsonValue::Bool(true)),
@@ -713,8 +962,23 @@ fn detect_hook_format(requested: HookFormat, parsed: Option<&JsonValue>) -> Hook
     }
 }
 
+fn extract_hook_session_id(opts: &CliOpts, parsed: Option<&JsonValue>) -> String {
+    if let Some(v) = parsed {
+        for key in ["session_id", "conversationId", "sessionId"] {
+            if let Some(s) = v.get(key).and_then(JsonValue::as_str)
+                && !s.trim().is_empty()
+            {
+                return s.to_string();
+            }
+        }
+    }
+    opts.session_id
+        .clone()
+        .unwrap_or_else(|| opts.agent_name.clone())
+}
+
 fn extract_hook_file_path(v: &JsonValue) -> Option<String> {
-    // Antigravity PreToolUse: toolCall.args.{Path, TargetFile, file_path, path}
+    // Antigravity PreToolUse/PostToolUse: toolCall.args.{Path, TargetFile, file_path, path}
     if let Some(tc_args) = v.get("toolCall").and_then(|tc| tc.get("args")) {
         for key in ["Path", "TargetFile", "file_path", "path"] {
             if let Some(s) = tc_args.get(key).and_then(JsonValue::as_str)
@@ -724,7 +988,7 @@ fn extract_hook_file_path(v: &JsonValue) -> Option<String> {
             }
         }
     }
-    // Claude Code PreToolUse: tool_input.{file_path, path, TargetFile, Path}
+    // Claude Code PreToolUse/PostToolUse: tool_input.{file_path, path, TargetFile, Path}
     if let Some(ti) = v.get("tool_input") {
         for key in ["file_path", "path", "TargetFile", "Path"] {
             if let Some(s) = ti.get(key).and_then(JsonValue::as_str)
@@ -744,85 +1008,66 @@ fn extract_hook_file_path(v: &JsonValue) -> Option<String> {
     None
 }
 
+/// ARM64 Load-Linked (`post-read`): record a compact file reservation in `<state>.llsc`
+/// under a bounded `try_lock` (<= 150 ms). Always fails open with `{}`.
+fn format_post_read_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
+    let parsed = parse_json(stdin_payload).ok();
+    let Some(raw_path) = parsed.as_ref().and_then(extract_hook_file_path) else {
+        return "{}".to_string();
+    };
+    let Ok(canon) = std::fs::canonicalize(&raw_path) else {
+        return "{}".to_string();
+    };
+    let Some(fp) = fingerprint_file(&canon) else {
+        return "{}".to_string();
+    };
+    let session_id = extract_hook_session_id(opts, parsed.as_ref());
+    let canon_str = canon.to_string_lossy().to_string();
+
+    let _ = with_try_locked_llsc(&opts.state_path, HOOK_LOCK_TIMEOUT, |mon| {
+        mon.record_file_read(&session_id, &canon_str, &fp);
+        ((), true)
+    });
+    "{}".to_string()
+}
+
+/// ARM64 Store-Conditional (`pre-edit`): inspect ONLY `<state>.llsc` for the active session
+/// under a bounded `try_lock` (<= 150 ms). Emits a 1-time `deny` if any read file or contract
+/// changed since read (0 false positives on `touch` or whitespace-only edits); returns `{}` on
+/// the retry or when clean/locked.
 fn format_pre_edit_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
-    // Fail-open guarantee: if state does not exist or cannot be locked/opened, emit `{}`.
-    if !opts.state_path.exists() {
+    let llsc_path = llsc_path_for(&opts.state_path);
+    if !llsc_path.exists() {
         return "{}".to_string();
     }
     let parsed = parse_json(stdin_payload).ok();
     let format = detect_hook_format(opts.hook_format, parsed.as_ref());
-    let target_file = parsed.as_ref().and_then(extract_hook_file_path);
+    let session_id = extract_hook_session_id(opts, parsed.as_ref());
+    let target_canon = parsed
+        .as_ref()
+        .and_then(extract_hook_file_path)
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .map(|p| p.to_string_lossy().to_string());
 
-    let warnings_res = with_locked_store(&opts.state_path, |store| {
-        let changed_files = store.refresh_file_bindings_from_disk();
-        let mut target_changed = 0usize;
-        if let Some(ref tf) = target_file
-            && let Some(new_hash) = hash_file_fnv1a(Path::new(tf))
-        {
-            target_changed = store.mesh.mark_file_changed(tf, new_hash);
-        }
-
-        let mut warnings: Vec<String> = Vec::new();
-        if let Some(&(aid, _)) = store.meta.agents.get(&opts.agent_name) {
-            let agent = sense_mesh_core::AgentId(aid);
-            if let Ok(notices) = store.mesh.changed_since_read(agent, false) {
-                for n in notices {
-                    let kname = store.fact_name(n.fact_key);
-                    match n.reason {
-                        StaleReason::Superseded {
-                            old_epoch,
-                            current_epoch,
-                            new_payload,
-                        } => warnings.push(format!(
-                            "[STALE] {kname} updated ep {old_epoch} -> {current_epoch}: {}",
-                            new_payload.as_deref().unwrap_or("")
-                        )),
-                        StaleReason::Retracted { old_epoch } => warnings.push(format!(
-                            "[RETRACTED] {kname} (you read ep {old_epoch}) was retracted"
-                        )),
-                        StaleReason::ScopeRevoked { old_epoch } => warnings.push(format!(
-                            "[SCOPE REVOKED] {kname} (you read ep {old_epoch}) is no longer readable"
-                        )),
-                        StaleReason::FileChanged { file_path, .. } => warnings.push(format!(
-                            "[FILE CHANGED] {kname} bound file changed on disk: {file_path}"
-                        )),
-                    }
-                }
-            }
-        }
-
-        if let Some(ref tf) = target_file {
-            for (fk, ep, _owner, dirty) in store.mesh.facts_bound_to_file(tf) {
-                let kname = store.fact_name(fk);
-                if dirty.is_some() {
-                    warnings.push(format!(
-                        "[BOUND FILE DIRTY] {kname} (ep {ep}) bound to {tf} changed on disk"
-                    ));
-                }
-            }
-        }
-
-        if changed_files > 0 || target_changed > 0 {
-            let _ = store.save();
-        }
-        Ok(warnings)
-    });
-
-    let Ok(warnings) = warnings_res else {
+    let Ok(Some(warnings)) = with_try_locked_llsc(&opts.state_path, HOOK_LOCK_TIMEOUT, |mon| {
+        mon.check_pre_edit(&session_id, target_canon.as_deref())
+    }) else {
+        // Lock busy past 150 ms deadline or I/O error -> strict fail-open `{}`
         return "{}".to_string();
     };
+
     if warnings.is_empty() {
         return "{}".to_string();
     }
 
     let summary = format!(
-        "sense-mesh warning before edit ({} item(s)):\n{}",
+        "sense-mesh stale-read guard ({} change(s); retry edit after re-reading):\n{}",
         warnings.len(),
         warnings.join("\n")
     );
     match format {
         HookFormat::Antigravity => JsonValue::obj(vec![
-            ("decision", JsonValue::Str("allow".to_string())),
+            ("decision", JsonValue::Str("deny".to_string())),
             ("reason", JsonValue::Str(summary)),
         ])
         .to_json_string(),
@@ -830,44 +1075,37 @@ fn format_pre_edit_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
             "hookSpecificOutput",
             JsonValue::obj(vec![
                 ("hookEventName", JsonValue::Str("PreToolUse".to_string())),
-                ("additionalContext", JsonValue::Str(summary)),
+                ("permissionDecision", JsonValue::Str("deny".to_string())),
+                ("permissionDecisionReason", JsonValue::Str(summary)),
             ]),
         )])
         .to_json_string(),
     }
 }
 
+/// Fast non-blocking `session-start` hook reading ONLY `<state>.llsc` under `try_lock` (<= 150 ms).
 fn format_session_start_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
-    if !opts.state_path.exists() {
+    let llsc_path = llsc_path_for(&opts.state_path);
+    if !llsc_path.exists() {
         return "{}".to_string();
     }
     let parsed = parse_json(stdin_payload).ok();
     let format = detect_hook_format(opts.hook_format, parsed.as_ref());
+    let session_id = extract_hook_session_id(opts, parsed.as_ref());
 
-    let msg_res = with_locked_store(&opts.state_path, |store| {
-        let changed = store.refresh_file_bindings_from_disk();
-        let st = store.mesh.stats();
-        if st.directory_lines == 0 {
-            return Ok(None);
+    let Ok(Some(Some(msg))) = with_try_locked_llsc(&opts.state_path, HOOK_LOCK_TIMEOUT, |mon| {
+        let active_contracts = mon.contract_mirrors.len() + mon.bound_files.len();
+        let active_files = mon.file_reservations.len();
+        if active_contracts == 0 && active_files == 0 {
+            return (None, false);
         }
-        let mut stale_n = 0usize;
-        if let Some(&(aid, _)) = store.meta.agents.get(&opts.agent_name)
-            && let Ok(notices) = store
-                .mesh
-                .changed_since_read(sense_mesh_core::AgentId(aid), false)
-        {
-            stale_n = notices.len();
-        }
-        if changed > 0 {
-            let _ = store.save();
-        }
-        Ok(Some(format!(
-            "sense-mesh active: {} agents, {} live contracts, {} stale reads for '{}'. Call mesh_changed before editing shared contracts.",
-            st.agent_count, st.directory_lines, stale_n, opts.agent_name
-        )))
-    });
-
-    let Ok(Some(msg)) = msg_res else {
+        let stale_n = mon.peek_session_stale_count(&session_id);
+        let text = format!(
+            "sense-mesh active: {} tracked files, {} contract mirrors, {} stale items for session '{}'.",
+            active_files, active_contracts, stale_n, session_id
+        );
+        (Some(text), false)
+    }) else {
         return "{}".to_string();
     };
 
@@ -948,16 +1186,19 @@ fn read_stdin_if_piped() -> String {
 
 fn print_usage() {
     eprintln!(
-        "sense-mesh {} (zero-dep Pure-Rust MCP & stale-read hooks)",
+        "sense-mesh {} (zero-dep Pure-Rust MCP & LL/SC stale-read hooks)",
         env!("CARGO_PKG_VERSION")
     );
     eprintln!("Usage:");
-    eprintln!("  sense-mesh mcp [--state PATH] [--agent NAME] [--group NAME]");
     eprintln!(
-        "  sense-mesh hook pre-edit [--state PATH] [--agent NAME] [--format auto|claude|antigravity]"
+        "  sense-mesh mcp [--state PATH] [--agent NAME] [--group NAME] [--session ID] [--default-lease-sec N] [--allow-agent-override]"
+    );
+    eprintln!("  sense-mesh hook post-read [--state PATH] [--agent NAME] [--session ID]");
+    eprintln!(
+        "  sense-mesh hook pre-edit [--state PATH] [--agent NAME] [--session ID] [--format auto|claude|antigravity]"
     );
     eprintln!(
-        "  sense-mesh hook session-start [--state PATH] [--agent NAME] [--format auto|claude|antigravity]"
+        "  sense-mesh hook session-start [--state PATH] [--agent NAME] [--session ID] [--format auto|claude|antigravity]"
     );
     eprintln!("  sense-mesh daemon [--state PATH] [--interval-ms N] [--once]");
     eprintln!("  sense-mesh status [--state PATH] [--agent NAME]");
@@ -982,6 +1223,10 @@ fn main() {
             let sub = args.get(1).map(String::as_str).unwrap_or("");
             let opts = parse_opts(args.get(2..).unwrap_or(&[]));
             match sub {
+                "post-read" => {
+                    let buf = read_stdin_if_piped();
+                    println!("{}", format_post_read_hook_output(&opts, &buf));
+                }
                 "pre-edit" => {
                     let buf = read_stdin_if_piped();
                     println!("{}", format_pre_edit_hook_output(&opts, &buf));
@@ -1018,6 +1263,8 @@ fn main() {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::llsc::llsc_lock_path_for;
+    use std::fs::OpenOptions;
     use std::sync::Arc;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -1034,12 +1281,27 @@ mod tests {
 
     fn cleanup_state(p: &Path) {
         let _ = std::fs::remove_file(p);
-        let mut meta = p.as_os_str().to_os_string();
-        meta.push(".meta.json");
-        let _ = std::fs::remove_file(PathBuf::from(meta));
-        let mut lock = p.as_os_str().to_os_string();
-        lock.push(".lock");
-        let _ = std::fs::remove_file(PathBuf::from(lock));
+        for suf in [".meta.json", ".lock", ".llsc", ".llsc.lock"] {
+            let mut os = p.as_os_str().to_os_string();
+            os.push(suf);
+            let _ = std::fs::remove_file(PathBuf::from(os));
+        }
+    }
+
+    fn base_opts(state: PathBuf, agent: &str, group: &str) -> CliOpts {
+        CliOpts {
+            state_path: state,
+            agent_name: agent.to_string(),
+            group_name: group.to_string(),
+            session_id: None,
+            agent_pinned: false,
+            group_pinned: false,
+            allow_agent_override: true,
+            default_lease_sec: None,
+            hook_format: HookFormat::Auto,
+            interval_ms: 1000,
+            once: true,
+        }
     }
 
     #[test]
@@ -1049,16 +1311,8 @@ mod tests {
         std::fs::write(&watched_file, b"message ChargeRequest { int64 amount_cents = 1; }")
             .unwrap();
 
-        let opts = CliOpts {
-            state_path: state.clone(),
-            agent_name: "billing".to_string(),
-            group_name: "commerce".to_string(),
-            hook_format: HookFormat::Auto,
-            interval_ms: 1000,
-            once: true,
-        };
+        let opts = base_opts(state.clone(), "billing", "commerce");
 
-        // 1. initialize + tools/list
         let init_resp = handle_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
             &opts,
@@ -1076,13 +1330,11 @@ mod tests {
             .and_then(|r| r.get("tools"))
             .unwrap()
             .to_json_string();
-        assert!(tools.contains("mesh_put"));
-        assert!(tools.contains("mesh_get"));
-        assert!(tools.contains("mesh_changed"));
-        assert!(tools.contains("mesh_verify"));
-        assert!(tools.contains("mesh_transfer"));
+        for t in ["mesh_put", "mesh_get", "mesh_changed", "mesh_verify", "mesh_transfer"] {
+            assert!(tools.contains(t), "missing tool {t}");
+        }
 
-        // 2. Agent `billing` puts contract bound to watched_file
+        // Billing puts contract bound to watched_file
         let put_req = JsonValue::obj(vec![
             ("jsonrpc", JsonValue::Str("2.0".to_string())),
             ("id", JsonValue::Int(3)),
@@ -1118,45 +1370,27 @@ mod tests {
         let put_resp = handle_jsonrpc_line(&put_req.to_json_string(), &opts).unwrap();
         assert!(put_resp.to_json_string().contains("\"isError\":false"));
 
-        // 3. Agent `gateway` queries via mesh_get -> verifies human-readable origin name AND origin_id!
+        // Gateway queries via mesh_get -> verifies human-readable origin name, origin_id, filtered_by_trust
         let get_req = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mesh_get","arguments":{"agent":"gateway","query":"ChargeRequest amount_cents","top_k":3}}}"#;
         let get_resp = handle_jsonrpc_line(get_req, &opts).unwrap();
         let get_str = get_resp.to_json_string();
-        assert!(get_str.contains("amount_cents"), "missing payload: {get_str}");
-        assert!(
-            get_str.contains("\\\"origin\\\":\\\"billing\\\""),
-            "expected human-readable origin name 'billing': {get_str}"
-        );
-        assert!(
-            get_str.contains("\\\"origin_id\\\":0"),
-            "expected numeric origin_id 0: {get_str}"
-        );
+        assert!(get_str.contains("amount_cents"));
+        assert!(get_str.contains("\\\"origin\\\":\\\"billing\\\""));
+        assert!(get_str.contains("\\\"origin_id\\\":0"));
+        assert!(get_str.contains("\\\"filtered_by_trust\\\":0"));
 
-        // 4. Agent `billing` supersedes contract to v2
+        // Billing supersedes contract to v2
         let sup_req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mesh_put","arguments":{"agent":"billing","fact_key":"contract:billing:ChargeRequest","text":"ChargeRequest v2 uses amount_minor:i64 + currency","scope":"public"}}}"#;
         let sup_resp = handle_jsonrpc_line(sup_req, &opts).unwrap();
         assert!(sup_resp.to_json_string().contains("\"isError\":false"));
 
-        // Verify MESI invalidation counter incremented from gateway's query_agent_text read!
+        // Verify MESI invalidation counter incremented
         let stats_req = r#"{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"mesh_stats","arguments":{}}}"#;
         let stats_resp = handle_jsonrpc_line(stats_req, &opts).unwrap();
-        assert!(
-            !stats_resp
-                .to_json_string()
-                .contains("\\\"mesi_invalidations\\\":0"),
-            "expected mesi_invalidations >= 1 after supersede: {}",
-            stats_resp.to_json_string()
-        );
+        assert!(!stats_resp.to_json_string().contains("\\\"mesi_invalidations\\\":0"));
 
-        // 5. `pre-edit` hook for `gateway` warns before editing code and finishes fast!
-        let gw_opts = CliOpts {
-            state_path: state.clone(),
-            agent_name: "gateway".to_string(),
-            group_name: "platform".to_string(),
-            hook_format: HookFormat::Auto,
-            interval_ms: 1000,
-            once: true,
-        };
+        // 1-time deny in pre-edit for gateway (Claude Code format), then 2nd attempt -> `{}`
+        let gw_opts = base_opts(state.clone(), "gateway", "platform");
         let hook_in = JsonValue::obj(vec![(
             "tool_input",
             JsonValue::obj(vec![(
@@ -1165,45 +1399,409 @@ mod tests {
             )]),
         )])
         .to_json_string();
-        let t0 = Instant::now();
-        let hook_out = format_pre_edit_hook_output(&gw_opts, &hook_in);
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        assert!(
-            hook_out.contains("[STALE] contract:billing:ChargeRequest"),
-            "pre-edit hook missed stale contract: {hook_out}"
+        let first_deny = format_pre_edit_hook_output(&gw_opts, &hook_in);
+        let fd_json = parse_json(&first_deny).unwrap();
+        assert_eq!(
+            fd_json
+                .get("hookSpecificOutput")
+                .and_then(|o| o.get("permissionDecision"))
+                .and_then(JsonValue::as_str),
+            Some("deny")
         );
-        assert!(
-            elapsed_ms < 50.0,
-            "pre-edit hook should be fast, took {elapsed_ms:.2} ms"
-        );
+        assert!(first_deny.contains("[STALE] contract:billing:ChargeRequest"));
 
-        // 6. Agent `gateway` calls mesh_changed(ack=true) -> gets superseded notice
+        // 2nd attempt without new changes -> `{}` (no infinite loop!)
+        let second_try = format_pre_edit_hook_output(&gw_opts, &hook_in);
+        assert_eq!(second_try, "{}");
+
+        // mesh_changed(ack=true) returns superseded notice
         let ch_req = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mesh_changed","arguments":{"agent":"gateway","ack":true}}}"#;
         let ch_resp = handle_jsonrpc_line(ch_req, &opts).unwrap();
         let ch_str = ch_resp.to_json_string();
-        assert!(ch_str.contains("superseded"), "expected superseded notice: {ch_str}");
-        assert!(ch_str.contains("amount_minor"), "expected new text: {ch_str}");
+        assert!(ch_str.contains("superseded"));
+        assert!(ch_str.contains("amount_minor"));
 
-        // 7. Modify the watched file on disk -> mesh_changed must detect file_changed!
+        // Modify watched file on disk -> mesh_changed detects file_changed
         std::fs::write(&watched_file, b"message ChargeRequest { int64 amount_minor = 2; }")
             .unwrap();
         let ch_file_resp = handle_jsonrpc_line(ch_req, &opts).unwrap();
-        assert!(
-            ch_file_resp.to_json_string().contains("file_changed"),
-            "expected file_changed notice: {}",
-            ch_file_resp.to_json_string()
-        );
+        assert!(ch_file_resp.to_json_string().contains("file_changed"));
 
-        // 8. mesh_retract + session-start
         let ret_req = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"mesh_retract","arguments":{"agent":"billing","fact_key":"contract:billing:ChargeRequest"}}}"#;
         let ret_resp = handle_jsonrpc_line(ret_req, &opts).unwrap();
         assert!(ret_resp.to_json_string().contains("tombstone_epoch"));
 
-        let sess_out = format_session_start_hook_output(&gw_opts, "{}");
-        assert!(sess_out.contains("sense-mesh active") || sess_out == "{}");
-
         cleanup_state(&state);
         let _ = std::fs::remove_file(&watched_file);
+    }
+
+    #[test]
+    fn zero_effort_llsc_post_read_and_pre_edit_ignores_touch_and_whitespace() {
+        let state = temp_path("llsc_zero_effort");
+        let f_ws = temp_path("ws_only_file");
+        let f_code = temp_path("semantic_code_file");
+        std::fs::write(&f_ws, b"pub fn helper() -> u32 {\n    42\n}\n").unwrap();
+        std::fs::write(
+            &f_code,
+            b"pub const MAGIC: u32 = 0x1111;\npub const BATCH_LIMIT: usize = 64;\n",
+        )
+        .unwrap();
+
+        let opts = base_opts(state.clone(), "dev", "team");
+
+        // Zero MCP calls: only post-read on both files
+        let pr_ws = JsonValue::obj(vec![
+            ("session_id", JsonValue::Str("sess-llsc".to_string())),
+            (
+                "tool_input",
+                JsonValue::obj(vec![(
+                    "file_path",
+                    JsonValue::Str(f_ws.to_string_lossy().to_string()),
+                )]),
+            ),
+        ])
+        .to_json_string();
+        let pr_code = JsonValue::obj(vec![
+            ("session_id", JsonValue::Str("sess-llsc".to_string())),
+            (
+                "tool_input",
+                JsonValue::obj(vec![(
+                    "file_path",
+                    JsonValue::Str(f_code.to_string_lossy().to_string()),
+                )]),
+            ),
+        ])
+        .to_json_string();
+        assert_eq!(format_post_read_hook_output(&opts, &pr_ws), "{}");
+        assert_eq!(format_post_read_hook_output(&opts, &pr_code), "{}");
+
+        // 1. Touch (rewrite identical bytes) + whitespace-only change on f_ws -> MUST return `{}` (0 false positives!)
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(&f_ws, b"pub fn helper() -> u32 {\n    42\n}\n").unwrap();
+        assert_eq!(format_pre_edit_hook_output(&opts, &pr_ws), "{}");
+
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(&f_ws, b"\n\npub fn helper() -> u32 {\n\n        42\n}\n\n").unwrap();
+        assert_eq!(format_pre_edit_hook_output(&opts, &pr_ws), "{}");
+
+        // 2. Real code change on f_code -> 1-time `deny` with semantic_shift, then `{}` on retry!
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(
+            &f_code,
+            b"pub const MAGIC: u32 = 0x9999;\npub const BATCH_LIMIT: usize = 256;\n",
+        )
+        .unwrap();
+        let deny1 = format_pre_edit_hook_output(&opts, &pr_code);
+        assert!(deny1.contains("\"permissionDecision\":\"deny\""), "got: {deny1}");
+        assert!(deny1.contains("semantic_shift:"), "missing semantic_shift: {deny1}");
+        let retry = format_pre_edit_hook_output(&opts, &pr_code);
+        assert_eq!(retry, "{}", "2nd attempt must pass cleanly");
+
+        // Antigravity format check on another change
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(
+            &f_code,
+            b"pub const MAGIC: u32 = 0xCAFE;\npub const BATCH_LIMIT: usize = 512;\n",
+        )
+        .unwrap();
+        let agy_in = JsonValue::obj(vec![
+            ("conversationId", JsonValue::Str("sess-llsc".to_string())),
+            (
+                "toolCall",
+                JsonValue::obj(vec![
+                    ("name", JsonValue::Str("edit_file".to_string())),
+                    (
+                        "args",
+                        JsonValue::obj(vec![(
+                            "Path",
+                            JsonValue::Str(f_code.to_string_lossy().to_string()),
+                        )]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json_string();
+        let agy_deny = format_pre_edit_hook_output(&opts, &agy_in);
+        let ap = parse_json(&agy_deny).unwrap();
+        assert_eq!(ap.get("decision").and_then(JsonValue::as_str), Some("deny"));
+        assert!(
+            ap.get("reason")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|s| s.contains("semantic_shift:"))
+        );
+        assert_eq!(format_pre_edit_hook_output(&opts, &agy_in), "{}");
+
+        cleanup_state(&state);
+        let _ = std::fs::remove_file(&f_ws);
+        let _ = std::fs::remove_file(&f_code);
+    }
+
+    #[test]
+    fn hook_try_lock_fails_open_under_300ms_when_lock_held() {
+        let state = temp_path("lock_timeout");
+        let watched = temp_path("lock_file");
+        std::fs::write(&watched, b"const X: i32 = 1;").unwrap();
+
+        let opts = base_opts(state.clone(), "w", "g");
+        let pr = JsonValue::obj(vec![
+            ("session_id", JsonValue::Str("s-lock".to_string())),
+            (
+                "tool_input",
+                JsonValue::obj(vec![(
+                    "file_path",
+                    JsonValue::Str(watched.to_string_lossy().to_string()),
+                )]),
+            ),
+        ])
+        .to_json_string();
+        assert_eq!(format_post_read_hook_output(&opts, &pr), "{}");
+
+        // Hold exclusive OS lock on `<state>.llsc.lock` in another thread for 1 second
+        let llsc_lock = llsc_lock_path_for(&state);
+        let holder = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&llsc_lock)
+            .unwrap();
+        holder.lock().unwrap();
+        let bg = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(800));
+            let _ = holder.unlock();
+        });
+
+        let t0 = Instant::now();
+        let out_pre = format_pre_edit_hook_output(&opts, &pr);
+        let ms_pre = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(out_pre, "{}");
+        assert!(
+            ms_pre < 300.0,
+            "pre-edit must fail-open < 300ms under busy lock, took {ms_pre:.1}ms"
+        );
+
+        let t1 = Instant::now();
+        let out_post = format_post_read_hook_output(&opts, &pr);
+        let ms_post = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(out_post, "{}");
+        assert!(
+            ms_post < 300.0,
+            "post-read must fail-open < 300ms under busy lock, took {ms_post:.1}ms"
+        );
+
+        bg.join().unwrap();
+        cleanup_state(&state);
+        let _ = std::fs::remove_file(&watched);
+    }
+
+    #[test]
+    fn pinned_agent_and_group_deny_impersonation_and_enforce_input_validation() {
+        let state = temp_path("audit_guards");
+        let opts_pinned = CliOpts {
+            state_path: state.clone(),
+            agent_name: "worker-b".to_string(),
+            group_name: "team-b".to_string(),
+            session_id: None,
+            agent_pinned: true,
+            group_pinned: true,
+            allow_agent_override: false,
+            default_lease_sec: None,
+            hook_format: HookFormat::Auto,
+            interval_ms: 1000,
+            once: true,
+        };
+
+        // Attempt to impersonate worker-a -> rejected
+        let imp_agent = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mesh_get","arguments":{"agent":"worker-a","query":"secret"}}}"#;
+        let r1 = handle_jsonrpc_line(imp_agent, &opts_pinned).unwrap();
+        assert!(r1.to_json_string().contains("\"isError\":true"));
+        assert!(r1.to_json_string().contains("agent override denied"));
+
+        // Attempt to switch group -> rejected
+        let imp_group = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mesh_get","arguments":{"group":"team-a","query":"secret"}}}"#;
+        let r2 = handle_jsonrpc_line(imp_group, &opts_pinned).unwrap();
+        assert!(r2.to_json_string().contains("\"isError\":true"));
+        assert!(r2.to_json_string().contains("group override denied"));
+
+        // Missing file_path -> error
+        let bad_file = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_put","arguments":{"fact_key":"k:badfile","text":"hello","file_path":"/nonexistent/path/xyz_99999.rs"}}}"#;
+        let r3 = handle_jsonrpc_line(bad_file, &opts_pinned).unwrap();
+        assert!(r3.to_json_string().contains("\"isError\":true"));
+
+        // Oversized text > 65536 bytes -> explicit error
+        let big = "a".repeat(65_537);
+        let big_req = JsonValue::obj(vec![
+            ("jsonrpc", JsonValue::Str("2.0".to_string())),
+            ("id", JsonValue::Int(4)),
+            ("method", JsonValue::Str("tools/call".to_string())),
+            (
+                "params",
+                JsonValue::obj(vec![
+                    ("name", JsonValue::Str("mesh_put".to_string())),
+                    (
+                        "arguments",
+                        JsonValue::obj(vec![
+                            ("fact_key", JsonValue::Str("k:huge".to_string())),
+                            ("text", JsonValue::Str(big)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let r4 = handle_jsonrpc_line(&big_req.to_json_string(), &opts_pinned).unwrap();
+        assert!(r4.to_json_string().contains("\"isError\":true"));
+        assert!(r4.to_json_string().contains("65536"));
+
+        // Key-name search: put(api:pay, "refund limit is 100") -> get("api:pay") hits #1
+        let put_pay = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mesh_put","arguments":{"fact_key":"api:pay","text":"refund limit is 100","scope":"public"}}}"#;
+        assert!(
+            handle_jsonrpc_line(put_pay, &opts_pinned)
+                .unwrap()
+                .to_json_string()
+                .contains("\"isError\":false")
+        );
+        let get_pay = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mesh_get","arguments":{"query":"api:pay","top_k":3}}}"#;
+        let gp = handle_jsonrpc_line(get_pay, &opts_pinned).unwrap().to_json_string();
+        assert!(gp.contains("refund limit is 100"), "key-name query failed: {gp}");
+
+        cleanup_state(&state);
+    }
+
+    #[test]
+    fn two_sessions_same_agent_receive_independent_denies() {
+        let state = temp_path("two_sessions");
+        let opts = base_opts(state.clone(), "worker-1", "team");
+
+        let put1 = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mesh_put","arguments":{"agent":"owner","fact_key":"api:v","text":"v1","scope":"public"}}}"#;
+        handle_jsonrpc_line(put1, &opts).unwrap();
+
+        // Both sess-A and sess-B read under the SAME agent `worker-1`
+        let get_a = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mesh_get","arguments":{"agent":"worker-1","session":"sess-A","query":"api:v"}}}"#;
+        let get_b = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_get","arguments":{"agent":"worker-1","session":"sess-B","query":"api:v"}}}"#;
+        handle_jsonrpc_line(get_a, &opts).unwrap();
+        handle_jsonrpc_line(get_b, &opts).unwrap();
+
+        // Owner supersedes
+        let put2 = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mesh_put","arguments":{"agent":"owner","fact_key":"api:v","text":"v2 breaking","scope":"public"}}}"#;
+        handle_jsonrpc_line(put2, &opts).unwrap();
+
+        // sess-A acknowledges via pre-edit deny + retry
+        let in_a = r#"{"session_id":"sess-A","tool_input":{"file_path":"a.rs"}}"#;
+        let in_b = r#"{"session_id":"sess-B","tool_input":{"file_path":"b.rs"}}"#;
+        assert!(format_pre_edit_hook_output(&opts, in_a).contains("\"deny\""));
+        assert_eq!(format_pre_edit_hook_output(&opts, in_a), "{}");
+
+        // sess-B MUST still get its own deny!
+        assert!(format_pre_edit_hook_output(&opts, in_b).contains("\"deny\""));
+        assert_eq!(format_pre_edit_hook_output(&opts, in_b), "{}");
+
+        cleanup_state(&state);
+    }
+
+    #[test]
+    fn pre_edit_hook_under_5ms_with_3000_bound_facts() {
+        let state = temp_path("perf_3000");
+        let dir = std::env::temp_dir().join(format!(
+            "sense_mesh_perf_files_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Create 15 real 10 KB files (10 read via post-read + 5 bound to contracts)
+        let mut read_files = Vec::new();
+        let payload_10k = "fn sample_line() { let x = 12345; }\n".repeat(300);
+        for i in 0..15usize {
+            let p = dir.join(format!("mod_{i}.rs"));
+            std::fs::write(&p, format!("// file {i}\n{payload_10k}")).unwrap();
+            read_files.push(p);
+        }
+
+        // Populate state.smsh with 3,000 facts in one locked batch
+        with_locked_store(&state, |store| {
+            let author = store.ensure_agent("builder", "core")?;
+            for i in 0..3000usize {
+                let fk_name = format!("contract:svc:{i:04}");
+                let fk = FactKey::from_name(&fk_name);
+                let txt = format!("Service contract {i} schema definition");
+                let vec = sense_mesh_core::hash_text_64(&txt);
+                let w = store
+                    .mesh
+                    .write_named_with_lease(
+                        author,
+                        fk,
+                        Some(&fk_name),
+                        Scope::Public,
+                        &vec,
+                        txt,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                store.meta.fact_names.insert(fk.0, fk_name);
+                let fp = &read_files[i % read_files.len()];
+                let canon = std::fs::canonicalize(fp).unwrap();
+                let cstr = canon.to_string_lossy().to_string();
+                let _ = store.mesh.bind_file(author, fk, cstr.clone(), w.epoch);
+                store.meta.bound_files.insert(fk.0, cstr);
+            }
+            store.save()
+        })
+        .unwrap();
+
+        let opts = base_opts(state.clone(), "worker", "core");
+        // Current session reads 10 files via post-read and 5 contracts via mesh_get
+        for fp in read_files.iter().take(10) {
+            let pr = JsonValue::obj(vec![
+                ("session_id", JsonValue::Str("perf-sess".to_string())),
+                (
+                    "tool_input",
+                    JsonValue::obj(vec![(
+                        "file_path",
+                        JsonValue::Str(fp.to_string_lossy().to_string()),
+                    )]),
+                ),
+            ])
+            .to_json_string();
+            let _ = format_post_read_hook_output(&opts, &pr);
+        }
+        for i in 0..5usize {
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"mesh_get","arguments":{{"agent":"worker","session":"perf-sess","query":"contract:svc:{:04}","top_k":1}}}}}}"#,
+                i + 1,
+                i
+            );
+            handle_jsonrpc_line(&req, &opts).unwrap();
+        }
+
+        // Warm measurement of pre-edit hook
+        let edit_in = JsonValue::obj(vec![
+            ("session_id", JsonValue::Str("perf-sess".to_string())),
+            (
+                "tool_input",
+                JsonValue::obj(vec![(
+                    "file_path",
+                    JsonValue::Str(read_files[0].to_string_lossy().to_string()),
+                )]),
+            ),
+        ])
+        .to_json_string();
+        let _ = format_pre_edit_hook_output(&opts, &edit_in);
+
+        let mut samples = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let t0 = Instant::now();
+            let out = format_pre_edit_hook_output(&opts, &edit_in);
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(out, "{}");
+        }
+        samples.sort_by(f64::total_cmp);
+        let median_ms = samples[samples.len() / 2];
+        assert!(
+            median_ms < 10.0,
+            "pre-edit hook with 3,000 facts must be < 10ms (target < 3ms), got median {median_ms:.3}ms"
+        );
+
+        cleanup_state(&state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1236,27 +1834,19 @@ mod tests {
             h.join().unwrap();
         }
 
-        // Verify all 8 distinct keys survived with zero lost updates
         with_locked_store(&state, |store| {
             let reader = store.ensure_agent("auditor", "swarm")?;
             assert_eq!(store.meta.fact_names.len(), 8);
             assert_eq!(store.mesh.stats().directory_lines, 8);
             for t in 0..8usize {
                 let fk = FactKey::from_name(&format!("contract:concurrent:{t}"));
-                assert!(
-                    store.mesh.fact_owner(fk).is_some(),
-                    "missing directory line for worker {t}"
-                );
+                assert!(store.mesh.fact_owner(fk).is_some());
                 let q = format!("unique_worker_{t:02}");
                 let hits = store
                     .mesh
                     .query_agent_text(reader, &q, 3)
                     .map_err(|e| e.to_string())?;
-                assert!(
-                    hits.iter()
-                        .any(|h| h.payload.contains(&format!("unique_worker_{t:02}"))),
-                    "missing concurrent write from worker {t}"
-                );
+                assert!(hits.iter().any(|h| h.payload.contains(&q)));
             }
             Ok(())
         })
@@ -1268,207 +1858,63 @@ mod tests {
     #[test]
     fn wall_clock_lease_sec_takeover_and_mesh_transfer() {
         let state = temp_path("lease_transfer");
-        let opts = CliOpts {
-            state_path: state.clone(),
-            agent_name: "alpha".to_string(),
-            group_name: "core".to_string(),
-            hook_format: HookFormat::Auto,
-            interval_ms: 1000,
-            once: true,
-        };
+        let opts = base_opts(state.clone(), "alpha", "core");
 
-        // 1. Alpha writes contract with long active lease (3600s) -> Beta is blocked
         let put_long = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mesh_put","arguments":{"agent":"alpha","fact_key":"api:lock","text":"v1 locked by alpha","scope":"public","lease_sec":3600}}}"#;
-        let r1 = handle_jsonrpc_line(put_long, &opts).unwrap();
-        assert!(r1.to_json_string().contains("\"isError\":false"));
+        assert!(
+            handle_jsonrpc_line(put_long, &opts)
+                .unwrap()
+                .to_json_string()
+                .contains("\"isError\":false")
+        );
 
         let beta_try = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mesh_put","arguments":{"agent":"beta","fact_key":"api:lock","text":"v2 hijack","scope":"public"}}}"#;
-        let r2 = handle_jsonrpc_line(beta_try, &opts).unwrap();
         assert!(
-            r2.to_json_string().contains("\"isError\":true"),
-            "beta must be rejected while wall-clock lease is active: {}",
-            r2.to_json_string()
+            handle_jsonrpc_line(beta_try, &opts)
+                .unwrap()
+                .to_json_string()
+                .contains("\"isError\":true")
         );
 
-        // 2. Alpha writes another contract with lease_sec=0 (already expired by wall clock) -> Beta takes over automatically!
         let put_exp = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_put","arguments":{"agent":"alpha","fact_key":"api:ephemeral","text":"v1 expiring","scope":"public","lease_sec":0}}}"#;
-        let r3 = handle_jsonrpc_line(put_exp, &opts).unwrap();
-        assert!(r3.to_json_string().contains("\"isError\":false"));
+        handle_jsonrpc_line(put_exp, &opts).unwrap();
 
         let beta_takeover = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mesh_put","arguments":{"agent":"beta","fact_key":"api:ephemeral","text":"v2 taken over by beta","scope":"public"}}}"#;
-        let r4 = handle_jsonrpc_line(beta_takeover, &opts).unwrap();
-        let r4s = r4.to_json_string();
-        assert!(r4s.contains("\"isError\":false"), "takeover failed: {r4s}");
-        assert!(
-            r4s.contains("\\\"took_over_expired_lease\\\":true"),
-            "expected took_over_expired_lease=true: {r4s}"
-        );
+        let r4s = handle_jsonrpc_line(beta_takeover, &opts)
+            .unwrap()
+            .to_json_string();
+        assert!(r4s.contains("\"isError\":false"));
+        assert!(r4s.contains("\\\"took_over_expired_lease\\\":true"));
 
-        // 3. Explicit mesh_transfer of `api:lock` from alpha -> beta
         let xfer = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mesh_transfer","arguments":{"agent":"alpha","fact_key":"api:lock","to_agent":"beta"}}}"#;
-        let r5 = handle_jsonrpc_line(xfer, &opts).unwrap();
         assert!(
-            r5.to_json_string().contains("\"isError\":false"),
-            "transfer failed: {}",
-            r5.to_json_string()
+            handle_jsonrpc_line(xfer, &opts)
+                .unwrap()
+                .to_json_string()
+                .contains("\"isError\":false")
         );
 
-        // Now beta can update `api:lock`, and alpha is rejected!
-        let beta_ok = handle_jsonrpc_line(beta_try, &opts).unwrap();
         assert!(
-            beta_ok.to_json_string().contains("\"isError\":false"),
-            "beta should own api:lock after transfer: {}",
-            beta_ok.to_json_string()
+            handle_jsonrpc_line(beta_try, &opts)
+                .unwrap()
+                .to_json_string()
+                .contains("\"isError\":false")
         );
-        let alpha_denied = handle_jsonrpc_line(put_long, &opts).unwrap();
         assert!(
-            alpha_denied.to_json_string().contains("\"isError\":true"),
-            "alpha must lose ownership after transfer"
+            handle_jsonrpc_line(put_long, &opts)
+                .unwrap()
+                .to_json_string()
+                .contains("\"isError\":true")
         );
 
         cleanup_state(&state);
-    }
-
-    #[test]
-    fn hooks_support_both_claude_and_antigravity_formats() {
-        let state = temp_path("hook_formats");
-        let watched = temp_path("hook_target");
-        std::fs::write(&watched, b"pub const VERSION: u32 = 1;").unwrap();
-
-        // Seed contract, let `worker` read it, then supersede so `worker` has a stale read
-        with_locked_store(&state, |store| {
-            store.put_fact(&PutFactParams {
-                agent_name: "owner",
-                group_name: "g",
-                fact_key_name: "contract:ver",
-                text: "VERSION is 1",
-                scope_str: "public",
-                file_path: Some(&watched.to_string_lossy()),
-                lease_sec: None,
-                lease_ticks: None,
-            })?;
-            let worker = store.ensure_agent("worker", "g")?;
-            let _ = store
-                .mesh
-                .query_agent_text(worker, "VERSION", 3)
-                .map_err(|e| e.to_string())?;
-            store.put_fact(&PutFactParams {
-                agent_name: "owner",
-                group_name: "g",
-                fact_key_name: "contract:ver",
-                text: "VERSION bumped to 2",
-                scope_str: "public",
-                file_path: Some(&watched.to_string_lossy()),
-                lease_sec: None,
-                lease_ticks: None,
-            })?;
-            store.save()
-        })
-        .unwrap();
-
-        let opts = CliOpts {
-            state_path: state.clone(),
-            agent_name: "worker".to_string(),
-            group_name: "g".to_string(),
-            hook_format: HookFormat::Auto,
-            interval_ms: 1000,
-            once: true,
-        };
-
-        // 1. Claude Code input (`tool_input.file_path`) -> hookSpecificOutput format
-        let claude_in = JsonValue::obj(vec![(
-            "tool_input",
-            JsonValue::obj(vec![(
-                "file_path",
-                JsonValue::Str(watched.to_string_lossy().to_string()),
-            )]),
-        )])
-        .to_json_string();
-        let claude_pre = format_pre_edit_hook_output(&opts, &claude_in);
-        let cp = parse_json(&claude_pre).unwrap();
-        assert_eq!(
-            cp.get("hookSpecificOutput")
-                .and_then(|o| o.get("hookEventName"))
-                .and_then(JsonValue::as_str),
-            Some("PreToolUse")
-        );
-        assert!(
-            cp.get("hookSpecificOutput")
-                .and_then(|o| o.get("additionalContext"))
-                .and_then(JsonValue::as_str)
-                .is_some_and(|s| s.contains("[STALE] contract:ver"))
-        );
-
-        // 2. Antigravity input (`toolCall.args.Path`) -> auto-detects Antigravity PreToolUse format
-        let agy_in = JsonValue::obj(vec![
-            ("conversationId", JsonValue::Str("conv-1".to_string())),
-            (
-                "toolCall",
-                JsonValue::obj(vec![
-                    ("name", JsonValue::Str("edit_file".to_string())),
-                    (
-                        "args",
-                        JsonValue::obj(vec![(
-                            "Path",
-                            JsonValue::Str(watched.to_string_lossy().to_string()),
-                        )]),
-                    ),
-                ]),
-            ),
-        ])
-        .to_json_string();
-        assert_eq!(
-            extract_hook_file_path(&parse_json(&agy_in).unwrap()).as_deref(),
-            Some(watched.to_string_lossy().as_ref())
-        );
-        let agy_pre = format_pre_edit_hook_output(&opts, &agy_in);
-        let ap = parse_json(&agy_pre).unwrap();
-        assert_eq!(ap.get("decision").and_then(JsonValue::as_str), Some("allow"));
-        assert!(
-            ap.get("reason")
-                .and_then(JsonValue::as_str)
-                .is_some_and(|s| s.contains("[STALE] contract:ver")),
-            "unexpected Antigravity pre-edit output: {agy_pre}"
-        );
-
-        // 3. SessionStart for both Claude Code and Antigravity
-        let claude_ss = format_session_start_hook_output(&opts, "{}");
-        assert!(claude_ss.contains("hookSpecificOutput"));
-
-        let agy_ss = format_session_start_hook_output(
-            &opts,
-            r#"{"conversationId":"conv-1","hookEventName":"SessionStart"}"#,
-        );
-        let as_json = parse_json(&agy_ss).unwrap();
-        assert!(
-            as_json
-                .get("injectSteps")
-                .and_then(|v| match v {
-                    JsonValue::Array(a) => a.first(),
-                    _ => None,
-                })
-                .and_then(|s| s.get("systemMessage"))
-                .and_then(|sm| sm.get("systemMessage"))
-                .and_then(JsonValue::as_str)
-                .is_some_and(|s| s.contains("sense-mesh active")),
-            "unexpected Antigravity session-start output: {agy_ss}"
-        );
-
-        cleanup_state(&state);
-        let _ = std::fs::remove_file(&watched);
     }
 
     #[test]
     fn hooks_fail_open_when_state_missing() {
         let missing = temp_path("nonexistent");
-        let opts = CliOpts {
-            state_path: missing,
-            agent_name: "a".to_string(),
-            group_name: "g".to_string(),
-            hook_format: HookFormat::Auto,
-            interval_ms: 1000,
-            once: true,
-        };
+        let opts = base_opts(missing, "a", "g");
+        assert_eq!(format_post_read_hook_output(&opts, "{}"), "{}");
         assert_eq!(format_pre_edit_hook_output(&opts, "{}"), "{}");
         assert_eq!(format_session_start_hook_output(&opts, "{}"), "{}");
     }

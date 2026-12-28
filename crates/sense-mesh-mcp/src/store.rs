@@ -1,8 +1,8 @@
-//! Persistent `SMSH v3` + atomic JSON metadata registry with exclusive `File::lock()`
+//! Persistent `SMSH v4` + atomic JSON metadata registry with exclusive `File::lock()`
 //! concurrency protection for `sense-mesh-mcp`.
 //!
-//! Multiple IDE windows, CLI calls, and `pre-edit` hooks share the same state file
-//! cleanly without an external database and without lost updates.
+//! Multiple IDE windows, CLI calls, and hooks share the same state file cleanly without
+//! an external database and without lost updates.
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -14,6 +14,9 @@ use sense_mesh_core::{
 };
 
 use crate::json::{JsonValue, parse_json};
+use crate::llsc::{FileFingerprint, fingerprint_file};
+
+pub const MAX_FACT_TEXT_BYTES: usize = 65_536;
 
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -27,6 +30,7 @@ pub struct RegistryMeta {
     pub groups: BTreeMap<String, u16>,
     pub fact_names: BTreeMap<u64, String>,
     pub leases_expires_unix: BTreeMap<u64, u64>,
+    pub bound_files: BTreeMap<u64, String>,
     pub next_group_id: u16,
 }
 
@@ -54,13 +58,18 @@ impl RegistryMeta {
         for (&fk, &exp) in &self.leases_expires_unix {
             leases_map.insert(fk.to_string(), JsonValue::Int(exp as i64));
         }
+        let mut bound_map = BTreeMap::new();
+        for (&fk, path) in &self.bound_files {
+            bound_map.insert(fk.to_string(), JsonValue::Str(path.clone()));
+        }
         JsonValue::obj(vec![
-            ("version", JsonValue::Int(2)),
+            ("version", JsonValue::Int(3)),
             ("next_group_id", JsonValue::Int(i64::from(self.next_group_id))),
             ("agents", JsonValue::Object(agents_map)),
             ("groups", JsonValue::Object(groups_map)),
             ("fact_names", JsonValue::Object(facts_map)),
             ("leases_expires_unix", JsonValue::Object(leases_map)),
+            ("bound_files", JsonValue::Object(bound_map)),
         ])
     }
 
@@ -111,6 +120,15 @@ impl RegistryMeta {
                 }
             }
         }
+        if let Some(bound) = v.get("bound_files").and_then(JsonValue::as_object) {
+            for (k_str, path_v) in bound {
+                if let Ok(fk) = k_str.parse::<u64>()
+                    && let Some(p) = path_v.as_str()
+                {
+                    meta.bound_files.insert(fk, p.to_string());
+                }
+            }
+        }
         meta
     }
 }
@@ -147,7 +165,7 @@ fn meta_path_for(state_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn lock_path_for(state_path: &Path) -> PathBuf {
+pub fn lock_path_for(state_path: &Path) -> PathBuf {
     let mut os = state_path.as_os_str().to_os_string();
     os.push(".lock");
     PathBuf::from(os)
@@ -173,8 +191,8 @@ fn default_mesh_config() -> MeshConfig {
 
 /// Execute `f` while holding an exclusive OS file lock on `<state_path>.lock`.
 ///
-/// Guarantees atomic `open/reload -> mutate -> save` across concurrent MCP windows,
-/// daemon ticks, and `pre-edit` / `session-start` hooks with zero lost updates.
+/// Guarantees atomic `open/reload -> mutate -> save` across concurrent MCP windows
+/// and daemon ticks with zero lost updates.
 pub fn with_locked_store<T, F>(state_path: &Path, f: F) -> Result<T, String>
 where
     F: FnOnce(&mut MeshStore) -> Result<T, String>,
@@ -337,23 +355,53 @@ pub struct PutFactParams<'a> {
 pub struct PutFactOutcome {
     pub fact_key: FactKey,
     pub epoch: u64,
-    pub file_hash: Option<u64>,
+    pub canonical_file_path: Option<String>,
+    pub file_fingerprint: Option<FileFingerprint>,
     pub lease_expires_unix: Option<u64>,
     pub took_over_expired_lease: bool,
 }
 
 impl MeshStore {
     pub fn put_fact(&mut self, params: &PutFactParams<'_>) -> Result<PutFactOutcome, String> {
+        if params.text.len() > MAX_FACT_TEXT_BYTES {
+            return Err(format!(
+                "text exceeds {} bytes limit (got {} bytes)",
+                MAX_FACT_TEXT_BYTES,
+                params.text.len()
+            ));
+        }
+
+        // Validate and canonicalize `file_path` BEFORE mutating mesh state.
+        let (canonical_file_path, file_fingerprint) = if let Some(fp) = params.file_path {
+            let trimmed = fp.trim();
+            if trimmed.is_empty() {
+                (None, None)
+            } else {
+                let canon = std::fs::canonicalize(trimmed).map_err(|e| {
+                    format!("file_path '{trimmed}' does not exist or cannot be resolved: {e}")
+                })?;
+                let finger = fingerprint_file(&canon).ok_or_else(|| {
+                    format!("file_path '{}' is not a readable regular file", canon.display())
+                })?;
+                (Some(canon.to_string_lossy().to_string()), Some(finger))
+            }
+        } else {
+            (None, None)
+        };
+
         let author = self.ensure_agent(params.agent_name, params.group_name)?;
         let scope = self.parse_scope(params.scope_str, params.group_name);
         let fk = FactKey::from_name(params.fact_key_name);
-        let vec = hash_text_64(params.text);
+        // Embed both fact key tokens and payload text for 1.58-bit SIMD while keeping stored payload pure.
+        let embed_input = format!("{} {}", params.fact_key_name, params.text);
+        let vec = hash_text_64(&embed_input);
         let now = now_unix_secs();
         let mut took_over = false;
 
-        let res = match self.mesh.write_with_lease(
+        let res = match self.mesh.write_named_with_lease(
             author,
             fk,
+            Some(params.fact_key_name),
             scope,
             &vec,
             params.text.to_string(),
@@ -379,9 +427,10 @@ impl MeshStore {
                 if claimed {
                     took_over = true;
                     self.mesh
-                        .write_with_lease(
+                        .write_named_with_lease(
                             author,
                             fk,
+                            Some(params.fact_key_name),
                             scope,
                             &vec,
                             params.text.to_string(),
@@ -407,13 +456,9 @@ impl MeshStore {
             None
         };
 
-        let mut hashed = None;
-        if let Some(fp) = params.file_path
-            && !fp.trim().is_empty()
-        {
-            let h = hash_file_fnv1a(Path::new(fp)).unwrap_or(0);
-            let _ = self.mesh.bind_file(author, fk, fp.to_string(), h);
-            hashed = Some(h);
+        if let (Some(cpath), Some(fp)) = (&canonical_file_path, &file_fingerprint) {
+            let _ = self.mesh.bind_file(author, fk, cpath.clone(), fp.content_hash);
+            self.meta.bound_files.insert(fk.0, cpath.clone());
         }
 
         // Propagate to peers right away so other windows see the update on next query.
@@ -421,7 +466,8 @@ impl MeshStore {
         Ok(PutFactOutcome {
             fact_key: fk,
             epoch: res.epoch,
-            file_hash: hashed,
+            canonical_file_path,
+            file_fingerprint,
             lease_expires_unix,
             took_over_expired_lease: took_over,
         })
