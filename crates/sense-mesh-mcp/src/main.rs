@@ -3,6 +3,7 @@
 //! Subcommands:
 //! - `sense-mesh mcp [--state PATH] [--agent NAME] [--group NAME] [--session ID] [--default-lease-sec N] [--allow-agent-override]`
 //! - `sense-mesh hook post-read [--state PATH] [--agent NAME] [--session ID]`
+//! - `sense-mesh hook post-edit [--state PATH] [--agent NAME] [--session ID]`
 //! - `sense-mesh hook pre-edit [--state PATH] [--agent NAME] [--session ID] [--format auto|claude|antigravity]`
 //! - `sense-mesh hook session-start [--state PATH] [--agent NAME] [--session ID] [--format auto|claude|antigravity]`
 //! - `sense-mesh daemon [--state PATH] [--interval-ms N] [--once]`
@@ -1008,7 +1009,18 @@ fn extract_hook_file_path(v: &JsonValue) -> Option<String> {
     None
 }
 
-/// ARM64 Load-Linked (`post-read`): record a compact file reservation in `<state>.llsc`
+fn canonicalize_best_effort(raw_path: &str) -> Option<String> {
+    let p = Path::new(raw_path);
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return Some(canon.to_string_lossy().to_string());
+    }
+    let parent = p.parent()?;
+    let fname = p.file_name()?;
+    let canon_parent = std::fs::canonicalize(parent).ok()?;
+    Some(canon_parent.join(fname).to_string_lossy().to_string())
+}
+
+/// ARM64 Load-Linked (`post-read`): record or refresh a compact file reservation in `<state>.llsc`
 /// under a bounded `try_lock` (<= 150 ms). Always fails open with `{}`.
 fn format_post_read_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
     let parsed = parse_json(stdin_payload).ok();
@@ -1031,10 +1043,17 @@ fn format_post_read_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
     "{}".to_string()
 }
 
+/// Refresh the current session's own LL reservation after `Edit`/`Write` (`post-edit`) so
+/// self-edits never trigger false stale-read denies for the editing session while other
+/// sessions still receive 1-time `deny` on the modified file. Always fails open with `{}`.
+fn format_post_edit_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
+    format_post_read_hook_output(opts, stdin_payload)
+}
+
 /// ARM64 Store-Conditional (`pre-edit`): inspect ONLY `<state>.llsc` for the active session
-/// under a bounded `try_lock` (<= 150 ms). Emits a 1-time `deny` if any read file or contract
-/// changed since read (0 false positives on `touch` or whitespace-only edits); returns `{}` on
-/// the retry or when clean/locked.
+/// under a bounded `try_lock` (<= 150 ms). Emits a 1-time `deny` if any read file in the same
+/// workspace or any mirrored contract changed since read (0 false positives on `touch` or
+/// whitespace-only edits); returns `{}` on the retry or when clean/locked.
 fn format_pre_edit_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
     let llsc_path = llsc_path_for(&opts.state_path);
     if !llsc_path.exists() {
@@ -1046,8 +1065,7 @@ fn format_pre_edit_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
     let target_canon = parsed
         .as_ref()
         .and_then(extract_hook_file_path)
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .map(|p| p.to_string_lossy().to_string());
+        .and_then(|p| canonicalize_best_effort(&p));
 
     let Ok(Some(warnings)) = with_try_locked_llsc(&opts.state_path, HOOK_LOCK_TIMEOUT, |mon| {
         mon.check_pre_edit(&session_id, target_canon.as_deref())
@@ -1194,6 +1212,7 @@ fn print_usage() {
         "  sense-mesh mcp [--state PATH] [--agent NAME] [--group NAME] [--session ID] [--default-lease-sec N] [--allow-agent-override]"
     );
     eprintln!("  sense-mesh hook post-read [--state PATH] [--agent NAME] [--session ID]");
+    eprintln!("  sense-mesh hook post-edit [--state PATH] [--agent NAME] [--session ID]");
     eprintln!(
         "  sense-mesh hook pre-edit [--state PATH] [--agent NAME] [--session ID] [--format auto|claude|antigravity]"
     );
@@ -1226,6 +1245,10 @@ fn main() {
                 "post-read" => {
                     let buf = read_stdin_if_piped();
                     println!("{}", format_post_read_hook_output(&opts, &buf));
+                }
+                "post-edit" => {
+                    let buf = read_stdin_if_piped();
+                    println!("{}", format_post_edit_hook_output(&opts, &buf));
                 }
                 "pre-edit" => {
                     let buf = read_stdin_if_piped();
@@ -1915,7 +1938,131 @@ mod tests {
         let missing = temp_path("nonexistent");
         let opts = base_opts(missing, "a", "g");
         assert_eq!(format_post_read_hook_output(&opts, "{}"), "{}");
+        assert_eq!(format_post_edit_hook_output(&opts, "{}"), "{}");
         assert_eq!(format_pre_edit_hook_output(&opts, "{}"), "{}");
         assert_eq!(format_session_start_hook_output(&opts, "{}"), "{}");
+    }
+
+    #[test]
+    fn post_edit_prevents_self_stale_while_other_session_still_gets_denied() {
+        let state = temp_path("self_stale");
+        let dir = std::env::temp_dir().join(format!(
+            "sense_mesh_self_stale_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let file_a = dir.join("a.rs");
+        let file_b = dir.join("b.rs");
+        std::fs::write(&file_a, b"pub const TAX_BPS: u32 = 100;\n").unwrap();
+        std::fs::write(&file_b, b"pub fn total(v: u32) -> u32 { v }\n").unwrap();
+
+        let opts = base_opts(state.clone(), "dev", "team");
+        let hook_json = |sess: &str, path: &Path| {
+            JsonValue::obj(vec![
+                ("session_id", JsonValue::Str(sess.to_string())),
+                (
+                    "tool_input",
+                    JsonValue::obj(vec![(
+                        "file_path",
+                        JsonValue::Str(path.to_string_lossy().to_string()),
+                    )]),
+                ),
+            ])
+            .to_json_string()
+        };
+
+        // Both S1 and S2 read file A.
+        assert_eq!(format_post_read_hook_output(&opts, &hook_json("S1", &file_a)), "{}");
+        assert_eq!(format_post_read_hook_output(&opts, &hook_json("S2", &file_a)), "{}");
+
+        // S1 edits file A and fires `hook post-edit` to refresh its own LL reservation.
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(&file_a, b"pub const TAX_BPS: u32 = 250;\npub const CURRENCY: &str = \"EUR\";\n").unwrap();
+        assert_eq!(format_post_edit_hook_output(&opts, &hook_json("S1", &file_a)), "{}");
+
+        // S1 edits file B (and file A again) -> 0 self-stale false positives!
+        assert_eq!(format_pre_edit_hook_output(&opts, &hook_json("S1", &file_b)), "{}");
+        assert_eq!(format_pre_edit_hook_output(&opts, &hook_json("S1", &file_a)), "{}");
+
+        // S2 edits file B -> MUST still receive 1-time deny referencing file A!
+        let s2_deny = format_pre_edit_hook_output(&opts, &hook_json("S2", &file_b));
+        assert!(s2_deny.contains("\"permissionDecision\":\"deny\""), "got: {s2_deny}");
+        assert!(s2_deny.contains("[FILE CHANGED]"), "got: {s2_deny}");
+        assert!(s2_deny.contains("a.rs"), "got: {s2_deny}");
+        // Retry for S2 passes cleanly.
+        assert_eq!(format_pre_edit_hook_output(&opts, &hook_json("S2", &file_b)), "{}");
+
+        cleanup_state(&state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_repo_raw_reservations_are_isolated_while_mesi_contracts_remain_cross_repo() {
+        let state = temp_path("cross_repo");
+        let base = std::env::temp_dir().join(format!(
+            "sense_mesh_cross_repo_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let repo1 = base.join("repo-a");
+        let repo2 = base.join("repo-b");
+        std::fs::create_dir_all(repo1.join(".git")).unwrap();
+        std::fs::create_dir_all(repo1.join("src")).unwrap();
+        std::fs::create_dir_all(repo2.join(".git")).unwrap();
+
+        let r1_foo = repo1.join("src/foo.rs");
+        let r1_bar = repo1.join("src/bar.rs");
+        let r2_cfg = repo2.join("config.json");
+        std::fs::write(&r1_foo, b"pub const PORT: u16 = 8080;\n").unwrap();
+        std::fs::write(&r1_bar, b"pub fn start() {}\n").unwrap();
+        std::fs::write(&r2_cfg, b"{\"env\":\"dev\"}\n").unwrap();
+
+        let opts = base_opts(state.clone(), "worker", "platform");
+        let hook_json = |sess: &str, path: &Path| {
+            JsonValue::obj(vec![
+                ("session_id", JsonValue::Str(sess.to_string())),
+                (
+                    "tool_input",
+                    JsonValue::obj(vec![(
+                        "file_path",
+                        JsonValue::Str(path.to_string_lossy().to_string()),
+                    )]),
+                ),
+            ])
+            .to_json_string()
+        };
+
+        // 1. S1 reads repo-a/src/foo.rs; another process modifies it on disk.
+        assert_eq!(format_post_read_hook_output(&opts, &hook_json("S1", &r1_foo)), "{}");
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(&r1_foo, b"pub const PORT: u16 = 9090;\npub const TLS: bool = true;\n").unwrap();
+
+        // 2. S1 edits repo-b/config.json -> MUST return `{}` (0 cross-repo noise) and NOT consume repo-a shown_hash!
+        assert_eq!(format_pre_edit_hook_output(&opts, &hook_json("S1", &r2_cfg)), "{}");
+
+        // 3. S1 returns to edit repo-a/src/bar.rs -> MUST still get 1-time deny for repo-a/src/foo.rs!
+        let r1_deny = format_pre_edit_hook_output(&opts, &hook_json("S1", &r1_bar));
+        assert!(r1_deny.contains("\"permissionDecision\":\"deny\""), "got: {r1_deny}");
+        assert!(r1_deny.contains("foo.rs"), "got: {r1_deny}");
+        assert_eq!(format_pre_edit_hook_output(&opts, &hook_json("S1", &r1_bar)), "{}");
+
+        // 4. Explicit cross-repo MESI contract (mesh_get) STILL triggers [STALE] when editing repo-b!
+        let put_v1 = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mesh_put","arguments":{"agent":"billing","fact_key":"contract:api:fee","text":"fee_bps = 150","scope":"public"}}}"#;
+        handle_jsonrpc_line(put_v1, &opts).unwrap();
+        let get_s1 = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mesh_get","arguments":{"agent":"worker","session":"S1","query":"contract:api:fee"}}}"#;
+        handle_jsonrpc_line(get_s1, &opts).unwrap();
+        let put_v2 = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_put","arguments":{"agent":"billing","fact_key":"contract:api:fee","text":"fee_bps = 275 breaking","scope":"public"}}}"#;
+        handle_jsonrpc_line(put_v2, &opts).unwrap();
+
+        let cross_contract_deny = format_pre_edit_hook_output(&opts, &hook_json("S1", &r2_cfg));
+        assert!(
+            cross_contract_deny.contains("\"permissionDecision\":\"deny\"")
+                && cross_contract_deny.contains("[STALE] contract:api:fee"),
+            "explicit MESI contract must still fire cross-repo, got: {cross_contract_deny}"
+        );
+
+        cleanup_state(&state);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

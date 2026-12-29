@@ -279,6 +279,21 @@ pub fn semantic_shift_pct(old_bk: &[u8; BIT_KEY_BYTES], new_bk: &[u8; BIT_KEY_BY
     (1.0 - sim).clamp(0.0, 1.0) * 100.0
 }
 
+/// Resolve the repository/workspace root for `path` by walking up from its parent directory
+/// to the nearest ancestor containing `.git` (file or directory). Falls back to `path.parent()`
+/// (or `path` itself if it has no parent).
+pub fn workspace_scope_for(path: &Path) -> PathBuf {
+    let start = path.parent().unwrap_or(path);
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        if dir.join(".git").exists() {
+            return dir.to_path_buf();
+        }
+        cur = dir.parent();
+    }
+    start.to_path_buf()
+}
+
 pub fn file_meta_stat(path: &Path) -> Option<(u128, u64)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
@@ -553,13 +568,23 @@ impl LlscMonitor {
     ) -> (Vec<String>, bool) {
         let mut warnings = Vec::new();
         let mut dirty = false;
+        let target_scope = target_canonical_file.map(|tf| workspace_scope_for(Path::new(tf)));
 
-        // 1. File LL Reservations for this session (zero-effort auto-tracking via post-read)
+        // 1. File LL Reservations for this session (zero-effort auto-tracking via post-read/post-edit).
+        // When `target_canonical_file` is known, scope raw file reservations to the same workspace
+        // (plus exact target match) so edits in repo B never trigger false denies or consume
+        // `shown_hash` for changed files in repo A.
         for res in &mut self.file_reservations {
             if res.session_id != session_id {
                 continue;
             }
             let p = Path::new(&res.canonical_path);
+            if let (Some(tf), Some(t_scope)) = (target_canonical_file, target_scope.as_deref())
+                && res.canonical_path != tf
+                && (!p.starts_with(t_scope) || workspace_scope_for(p) != t_scope)
+            {
+                continue;
+            }
             let Some((mtime_ns, file_size)) = file_meta_stat(p) else {
                 continue;
             };
