@@ -14,11 +14,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sense_mesh_core::{BIT_KEY_BYTES, encode_bit_key, fnv1a_32, fnv1a_64, hash_text_64};
 
 const LLSC_MAGIC: [u8; 4] = *b"LLSC";
-const LLSC_VERSION: u8 = 1;
+const LLSC_VERSION: u8 = 2;
 
 const MAX_FILE_RESERVATIONS: usize = 512;
 const MAX_CONTRACT_MIRRORS: usize = 1_024;
 const MAX_BOUND_FILES: usize = 4_096;
+const MAX_SESSION_SHOWN: usize = 2_048;
 const MAX_SNIPPET_BYTES: usize = 200;
 const MAX_READ_BYTES_FOR_HASH: usize = 2 * 1024 * 1024;
 
@@ -94,12 +95,22 @@ pub struct BoundFileMirror {
     pub last_seq: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct SessionShownEntry {
+    pub session_id: String,
+    pub fact_key_hash: u64,
+    pub shown_epoch: u64,
+    pub shown_file_hash: u64,
+    pub last_seq: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LlscMonitor {
     pub seq: u64,
     pub file_reservations: Vec<FileReservation>,
     pub contract_mirrors: Vec<ContractMirror>,
     pub bound_files: Vec<BoundFileMirror>,
+    pub session_shown: Vec<SessionShownEntry>,
 }
 
 #[derive(Clone, Debug)]
@@ -556,14 +567,63 @@ impl LlscMonitor {
         self.bound_files.retain(|b| b.fact_key_hash != fact_key_hash);
     }
 
-    /// Store-Conditional (`pre-edit`) check for a single `session_id` + optional `target_file`.
+    fn get_session_shown(&self, session_id: &str, fact_key_hash: u64) -> (u64, u64) {
+        self.session_shown
+            .iter()
+            .find(|e| e.session_id == session_id && e.fact_key_hash == fact_key_hash)
+            .map_or((0, 0), |e| (e.shown_epoch, e.shown_file_hash))
+    }
+
+    fn set_session_shown(
+        &mut self,
+        session_id: &str,
+        fact_key_hash: u64,
+        shown_epoch: Option<u64>,
+        shown_file_hash: Option<u64>,
+    ) {
+        let seq = self.next_seq();
+        if let Some(existing) = self
+            .session_shown
+            .iter_mut()
+            .find(|e| e.session_id == session_id && e.fact_key_hash == fact_key_hash)
+        {
+            if let Some(ep) = shown_epoch {
+                existing.shown_epoch = ep;
+            }
+            if let Some(fh) = shown_file_hash {
+                existing.shown_file_hash = fh;
+            }
+            existing.last_seq = seq;
+            return;
+        }
+        if self.session_shown.len() >= MAX_SESSION_SHOWN
+            && let Some((evict_idx, _)) = self
+                .session_shown
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_seq)
+        {
+            self.session_shown.swap_remove(evict_idx);
+        }
+        self.session_shown.push(SessionShownEntry {
+            session_id: session_id.to_string(),
+            fact_key_hash,
+            shown_epoch: shown_epoch.unwrap_or(0),
+            shown_file_hash: shown_file_hash.unwrap_or(0),
+            last_seq: seq,
+        });
+    }
+
+    /// Store-Conditional (`pre-edit`) check for a single `session_id` + `agent_name` + optional `target_file`.
     ///
-    /// Inspects ONLY this session's `file_reservations`, `contract_mirrors`, and any
-    /// `bound_files` matching `target_file`. Marks every emitted warning as shown so the
-    /// next edit attempt succeeds with `{}` (1-time `deny`, zero infinite loops).
+    /// Inspects ONLY this session's `file_reservations` (scoped to `target_file`'s workspace),
+    /// matching `contract_mirrors` (by `session_id` OR agent-level `agent_name` from MCP), and any
+    /// `bound_files` matching `target_file`. Tracks per-session shown state so multiple windows
+    /// sharing one `--agent` never silence each other's 1-time `deny`.
     pub fn check_pre_edit(
         &mut self,
         session_id: &str,
+        agent_name: &str,
         target_canonical_file: Option<&str>,
     ) -> (Vec<String>, bool) {
         let mut warnings = Vec::new();
@@ -622,15 +682,50 @@ impl LlscMonitor {
             }
         }
 
-        // 2. Contract Read-Receipt Mirrors for this session
-        for m in &mut self.contract_mirrors {
-            if m.session_id != session_id {
-                continue;
+        // 2. Contract Read-Receipt Mirrors for this session (or agent-level MCP mirror when IDE
+        // passes a conversation UUID to pre-edit while MCP recorded receipts under `agent_name`).
+        // Prefer exact session match over agent-level fallback for the same `fact_key_hash`.
+        let mut matched_indices: Vec<usize> = Vec::new();
+        let mut seen_fk_hashes: Vec<u64> = Vec::new();
+        for (idx, m) in self.contract_mirrors.iter().enumerate() {
+            if m.session_id == session_id {
+                matched_indices.push(idx);
+                seen_fk_hashes.push(m.fact_key_hash);
             }
+        }
+        if !agent_name.is_empty() && agent_name != session_id {
+            for (idx, m) in self.contract_mirrors.iter().enumerate() {
+                if m.session_id == agent_name && !seen_fk_hashes.contains(&m.fact_key_hash) {
+                    matched_indices.push(idx);
+                    seen_fk_hashes.push(m.fact_key_hash);
+                }
+            }
+        }
+
+        let mut shown_updates: Vec<(u64, Option<u64>, Option<u64>)> = Vec::new();
+        for idx in matched_indices {
+            let fk_hash = self.contract_mirrors[idx].fact_key_hash;
+            let is_exact_session = self.contract_mirrors[idx].session_id == session_id;
+            let (sess_ep, sess_fh) = self.get_session_shown(session_id, fk_hash);
+            let m = &mut self.contract_mirrors[idx];
+            let effective_shown_epoch = if is_exact_session {
+                m.shown_epoch.max(sess_ep)
+            } else {
+                sess_ep
+            };
+            let effective_shown_file_hash = if is_exact_session {
+                if sess_fh != 0 { sess_fh } else { m.shown_file_hash }
+            } else {
+                sess_fh
+            };
+
             match m.status {
                 MirrorStatus::Superseded => {
-                    if m.current_epoch > m.read_epoch && m.current_epoch != m.shown_epoch {
-                        m.shown_epoch = m.current_epoch;
+                    if m.current_epoch > m.read_epoch && m.current_epoch != effective_shown_epoch {
+                        if is_exact_session {
+                            m.shown_epoch = m.current_epoch;
+                        }
+                        shown_updates.push((fk_hash, Some(m.current_epoch), None));
                         dirty = true;
                         warnings.push(format!(
                             "[STALE] {} updated ep {} -> {}: {}",
@@ -639,8 +734,11 @@ impl LlscMonitor {
                     }
                 }
                 MirrorStatus::Retracted => {
-                    if m.current_epoch != m.shown_epoch {
-                        m.shown_epoch = m.current_epoch;
+                    if m.current_epoch != effective_shown_epoch {
+                        if is_exact_session {
+                            m.shown_epoch = m.current_epoch;
+                        }
+                        shown_updates.push((fk_hash, Some(m.current_epoch), None));
                         dirty = true;
                         warnings.push(format!(
                             "[RETRACTED] {} (you read ep {}) was retracted",
@@ -649,8 +747,11 @@ impl LlscMonitor {
                     }
                 }
                 MirrorStatus::ScopeRevoked => {
-                    if m.current_epoch != m.shown_epoch {
-                        m.shown_epoch = m.current_epoch;
+                    if m.current_epoch != effective_shown_epoch {
+                        if is_exact_session {
+                            m.shown_epoch = m.current_epoch;
+                        }
+                        shown_updates.push((fk_hash, Some(m.current_epoch), None));
                         dirty = true;
                         warnings.push(format!(
                             "[SCOPE REVOKED] {} (you read ep {}) is no longer readable",
@@ -661,7 +762,7 @@ impl LlscMonitor {
                 MirrorStatus::Live => {}
             }
 
-            // Check bound file on disk ONLY for this session's mirrored contracts
+            // Check bound file on disk ONLY for matched mirrored contracts
             if !m.bound_canonical_path.is_empty() && m.status == MirrorStatus::Live {
                 let bp = Path::new(&m.bound_canonical_path);
                 if let Some((mtime_ns, file_size)) = file_meta_stat(bp)
@@ -677,9 +778,12 @@ impl LlscMonitor {
                         m.bound_size = fp.file_size;
                         m.bound_hash = fp.content_hash;
                         dirty = true;
-                    } else if fp.content_hash != m.shown_file_hash {
+                    } else if fp.content_hash != effective_shown_file_hash {
                         let shift = semantic_shift_pct(&m.bound_bit_key, &fp.bit_key);
-                        m.shown_file_hash = fp.content_hash;
+                        if is_exact_session {
+                            m.shown_file_hash = fp.content_hash;
+                        }
+                        shown_updates.push((fk_hash, None, Some(fp.content_hash)));
                         dirty = true;
                         warnings.push(format!(
                             "[FILE CHANGED] {} bound file changed on disk: {} (semantic_shift: {:.1}%)",
@@ -689,63 +793,100 @@ impl LlscMonitor {
                 }
             }
         }
+        for (fk_hash, ep, fh) in shown_updates {
+            self.set_session_shown(session_id, fk_hash, ep, fh);
+        }
 
-        // 3. If target_file is being edited directly and is bound to a contract, check only that file
+        // 3. If target_file is being edited directly and is bound to a contract, check only that file.
+        // Skip if this session's own FileReservation already matches the file on disk (owner self-edit
+        // or re-read), and track 1-time denies per session without clobbering global `b.bound_hash`.
         if let Some(tf) = target_canonical_file {
-            for b in &mut self.bound_files {
-                if b.bound_canonical_path != tf {
+            let mut bound_shown_updates: Vec<(u64, u64)> = Vec::new();
+            for b_idx in 0..self.bound_files.len() {
+                if self.bound_files[b_idx].bound_canonical_path != tf {
                     continue;
                 }
-                // Skip if already reported via this session's contract mirror
-                let already_mirrored = self
-                    .contract_mirrors
-                    .iter()
-                    .any(|m| m.session_id == session_id && m.fact_key_hash == b.fact_key_hash);
+                let fk_hash = self.bound_files[b_idx].fact_key_hash;
+                let already_mirrored = self.contract_mirrors.iter().any(|m| {
+                    (m.session_id == session_id
+                        || (!agent_name.is_empty() && m.session_id == agent_name))
+                        && m.fact_key_hash == fk_hash
+                });
                 if already_mirrored {
                     continue;
                 }
-                let bp = Path::new(&b.bound_canonical_path);
-                if let Some((mtime_ns, file_size)) = file_meta_stat(bp)
-                    && (mtime_ns != b.bound_mtime_ns || file_size != b.bound_size)
-                    && let Some(fp) = fingerprint_file(bp)
+                let bp = Path::new(&self.bound_files[b_idx].bound_canonical_path);
+                let Some((mtime_ns, file_size)) = file_meta_stat(bp) else {
+                    continue;
+                };
+                if mtime_ns == self.bound_files[b_idx].bound_mtime_ns
+                    && file_size == self.bound_files[b_idx].bound_size
                 {
-                    if fp.content_hash == b.bound_hash {
-                        b.bound_mtime_ns = fp.mtime_ns;
-                        b.bound_size = fp.file_size;
-                        dirty = true;
-                    } else if fp.norm_code_hash == b.bound_norm_hash {
-                        b.bound_mtime_ns = fp.mtime_ns;
-                        b.bound_size = fp.file_size;
-                        b.bound_hash = fp.content_hash;
-                        dirty = true;
-                    } else {
-                        let shift = semantic_shift_pct(&b.bound_bit_key, &fp.bit_key);
-                        // Record once by updating bound_hash on the mirror index
-                        b.bound_mtime_ns = fp.mtime_ns;
-                        b.bound_size = fp.file_size;
-                        b.bound_hash = fp.content_hash;
-                        b.bound_norm_hash = fp.norm_code_hash;
-                        b.bound_bit_key = fp.bit_key;
-                        dirty = true;
-                        warnings.push(format!(
-                            "[BOUND FILE DIRTY] {} (ep {}) bound to {} changed on disk (semantic_shift: {:.1}%)",
-                            b.fact_key_name, b.current_epoch, b.bound_canonical_path, shift
-                        ));
-                    }
+                    continue;
                 }
+                let Some(fp) = fingerprint_file(bp) else {
+                    continue;
+                };
+                if fp.content_hash == self.bound_files[b_idx].bound_hash {
+                    self.bound_files[b_idx].bound_mtime_ns = fp.mtime_ns;
+                    self.bound_files[b_idx].bound_size = fp.file_size;
+                    dirty = true;
+                    continue;
+                }
+                if fp.norm_code_hash == self.bound_files[b_idx].bound_norm_hash {
+                    self.bound_files[b_idx].bound_mtime_ns = fp.mtime_ns;
+                    self.bound_files[b_idx].bound_size = fp.file_size;
+                    self.bound_files[b_idx].bound_hash = fp.content_hash;
+                    dirty = true;
+                    continue;
+                }
+                // If this session already has an up-to-date LL FileReservation for `tf`
+                // (e.g. owner just edited via post-edit or freshly re-read via post-read),
+                // do NOT emit `[BOUND FILE DIRTY]` and do NOT touch global `b.bound_hash`.
+                let session_has_fresh_res = self.file_reservations.iter().any(|r| {
+                    r.session_id == session_id
+                        && r.canonical_path == tf
+                        && (r.content_hash == fp.content_hash
+                            || r.norm_code_hash == fp.norm_code_hash)
+                });
+                if session_has_fresh_res {
+                    continue;
+                }
+                let (_, prev_shown_fh) = self.get_session_shown(session_id, fk_hash);
+                if fp.content_hash != prev_shown_fh {
+                    let b = &self.bound_files[b_idx];
+                    let shift = semantic_shift_pct(&b.bound_bit_key, &fp.bit_key);
+                    bound_shown_updates.push((fk_hash, fp.content_hash));
+                    dirty = true;
+                    warnings.push(format!(
+                        "[BOUND FILE DIRTY] {} (ep {}) bound to {} changed on disk (semantic_shift: {:.1}%)",
+                        b.fact_key_name, b.current_epoch, b.bound_canonical_path, shift
+                    ));
+                }
+            }
+            for (fk_hash, fh) in bound_shown_updates {
+                self.set_session_shown(session_id, fk_hash, None, Some(fh));
             }
         }
 
         (warnings, dirty)
     }
 
-    /// Count active stale contract/file items for `session_id` without marking them shown.
-    pub fn peek_session_stale_count(&self, session_id: &str) -> usize {
+    /// Count active stale contract/file items for `session_id` (and agent-level MCP mirrors)
+    /// without marking them shown.
+    pub fn peek_session_stale_count(&self, session_id: &str, agent_name: &str) -> usize {
         let mut count = 0usize;
+        let mut seen_fk: Vec<u64> = Vec::new();
         for m in &self.contract_mirrors {
-            if m.session_id != session_id {
+            if m.session_id != session_id
+                && (agent_name.is_empty() || m.session_id != agent_name)
+            {
                 continue;
             }
+            if seen_fk.contains(&m.fact_key_hash) {
+                continue;
+            }
+            seen_fk.push(m.fact_key_hash);
             if m.status != MirrorStatus::Live {
                 count = count.saturating_add(1);
             }
@@ -848,13 +989,26 @@ impl LlscMonitor {
             put_u64(&mut out, b.last_seq);
         }
 
+        put_u32(&mut out, self.session_shown.len() as u32);
+        for s in &self.session_shown {
+            put_str(&mut out, &s.session_id);
+            put_u64(&mut out, s.fact_key_hash);
+            put_u64(&mut out, s.shown_epoch);
+            put_u64(&mut out, s.shown_file_hash);
+            put_u64(&mut out, s.last_seq);
+        }
+
         let csum = fnv1a_32(&out);
         out.extend_from_slice(&csum.to_le_bytes());
         out
     }
 
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
-        if data.len() < 14 || data[0..4] != LLSC_MAGIC || data[4] != LLSC_VERSION {
+        if data.len() < 14 || data[0..4] != LLSC_MAGIC {
+            return None;
+        }
+        let ver = data[4];
+        if ver != 1 && ver != LLSC_VERSION {
             return None;
         }
         let body_len = data.len() - 4;
@@ -967,11 +1121,32 @@ impl LlscMonitor {
             });
         }
 
+        let mut session_shown = Vec::new();
+        if ver >= 2 && cur.pos < cur.buf.len() {
+            let n_sh = (cur.u32()? as usize).min(MAX_SESSION_SHOWN);
+            session_shown.reserve(n_sh);
+            for _ in 0..n_sh {
+                let session_id = cur.str_val()?;
+                let fact_key_hash = cur.u64()?;
+                let shown_epoch = cur.u64()?;
+                let shown_file_hash = cur.u64()?;
+                let last_seq = cur.u64()?;
+                session_shown.push(SessionShownEntry {
+                    session_id,
+                    fact_key_hash,
+                    shown_epoch,
+                    shown_file_hash,
+                    last_seq,
+                });
+            }
+        }
+
         Some(Self {
             seq,
             file_reservations,
             contract_mirrors,
             bound_files,
+            session_shown,
         })
     }
 }

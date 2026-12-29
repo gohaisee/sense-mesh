@@ -84,81 +84,105 @@ impl Default for CliOpts {
     }
 }
 
-fn parse_opts(args: &[String]) -> CliOpts {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParseAction {
+    Help,
+    Version,
+}
+
+fn parse_opts(args: &[String]) -> Result<Result<CliOpts, ParseAction>, String> {
     let mut opts = CliOpts::default();
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--help" | "-h" => return Ok(Err(ParseAction::Help)),
+            "--version" | "-V" => return Ok(Err(ParseAction::Version)),
             "--state" => {
-                if let Some(v) = args.get(i + 1) {
-                    opts.state_path = PathBuf::from(v);
-                    i += 2;
-                    continue;
-                }
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --state".to_string())?;
+                opts.state_path = PathBuf::from(v);
+                i += 2;
+                continue;
             }
             "--agent" => {
-                if let Some(v) = args.get(i + 1) {
-                    opts.agent_name = v.clone();
-                    opts.agent_pinned = true;
-                    i += 2;
-                    continue;
-                }
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --agent".to_string())?;
+                opts.agent_name = v.clone();
+                opts.agent_pinned = true;
+                i += 2;
+                continue;
             }
             "--group" => {
-                if let Some(v) = args.get(i + 1) {
-                    opts.group_name = v.clone();
-                    opts.group_pinned = true;
-                    i += 2;
-                    continue;
-                }
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --group".to_string())?;
+                opts.group_name = v.clone();
+                opts.group_pinned = true;
+                i += 2;
+                continue;
             }
             "--session" => {
-                if let Some(v) = args.get(i + 1) {
-                    opts.session_id = Some(v.clone());
-                    i += 2;
-                    continue;
-                }
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --session".to_string())?;
+                opts.session_id = Some(v.clone());
+                i += 2;
+                continue;
             }
             "--allow-agent-override" => {
                 opts.allow_agent_override = true;
             }
             "--default-lease-sec" => {
-                if let Some(v) = args.get(i + 1)
-                    && let Ok(sec) = v.parse::<u64>()
-                {
-                    opts.default_lease_sec = Some(sec);
-                    i += 2;
-                    continue;
-                }
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --default-lease-sec".to_string())?;
+                let sec = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --default-lease-sec value '{v}'"))?;
+                opts.default_lease_sec = Some(sec);
+                i += 2;
+                continue;
             }
             "--format" => {
-                if let Some(v) = args.get(i + 1) {
-                    opts.hook_format = match v.trim().to_ascii_lowercase().as_str() {
-                        "claude" => HookFormat::Claude,
-                        "antigravity" | "agy" => HookFormat::Antigravity,
-                        _ => HookFormat::Auto,
-                    };
-                    i += 2;
-                    continue;
-                }
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --format".to_string())?;
+                opts.hook_format = match v.trim().to_ascii_lowercase().as_str() {
+                    "claude" => HookFormat::Claude,
+                    "antigravity" | "agy" => HookFormat::Antigravity,
+                    "auto" => HookFormat::Auto,
+                    other => {
+                        return Err(format!(
+                            "invalid --format '{other}' (expected auto|claude|antigravity)"
+                        ));
+                    }
+                };
+                i += 2;
+                continue;
             }
             "--interval-ms" => {
-                if let Some(v) = args.get(i + 1)
-                    && let Ok(ms) = v.parse::<u64>()
-                {
-                    opts.interval_ms = ms.max(100);
-                    i += 2;
-                    continue;
-                }
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --interval-ms".to_string())?;
+                let ms = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --interval-ms value '{v}'"))?;
+                opts.interval_ms = ms.max(100);
+                i += 2;
+                continue;
             }
             "--once" => {
                 opts.once = true;
             }
-            _ => {}
+            other => {
+                return Err(format!("unknown argument '{other}'"));
+            }
         }
         i += 1;
     }
-    opts
+    Ok(Ok(opts))
 }
 
 fn scope_label(scope: Scope) -> String {
@@ -348,6 +372,9 @@ fn call_tool_on_store(
                 .get("fact_key")
                 .and_then(JsonValue::as_str)
                 .ok_or_else(|| "missing required string argument 'fact_key'".to_string())?;
+            if fact_key_name.trim().is_empty() {
+                return Err("fact_key must not be empty".to_string());
+            }
             let text = args
                 .get("text")
                 .and_then(JsonValue::as_str)
@@ -373,6 +400,8 @@ fn call_tool_on_store(
                 lease_sec,
                 lease_ticks,
             })?;
+            // Sweep superseded stale epochs so `state.smsh` stays O(live keys).
+            let _ = store.mesh.gc_stale_epochs(0);
             store.save()?;
 
             // Mirror contract update into fast `<state>.llsc` L1 monitor
@@ -696,14 +725,24 @@ fn call_tool_on_store(
                 .map_err(|e| format!("report_verification failed: {e}"))?;
             store.save()?;
 
-            Ok(JsonValue::obj(vec![
+            let mut fields = vec![
                 ("ok", JsonValue::Bool(true)),
                 ("fact_key", JsonValue::Str(fact_key_name.to_string())),
                 ("epoch", JsonValue::Int(epoch as i64)),
                 ("is_valid", JsonValue::Bool(is_valid)),
                 ("slot_updated", JsonValue::Bool(verified)),
                 ("evidence", JsonValue::Str(evidence.to_string())),
-            ]))
+            ];
+            if !verified {
+                fields.push((
+                    "warning",
+                    JsonValue::Str(
+                        "fact/epoch not in caller L1 cache (call mesh_get first or verify epoch)"
+                            .to_string(),
+                    ),
+                ));
+            }
+            Ok(JsonValue::obj(fields))
         }
         "mesh_transfer" => {
             let fact_key_name = args
@@ -753,6 +792,7 @@ fn call_tool_on_store(
             store.meta.leases_expires_unix.remove(&fk.0);
             store.meta.bound_files.remove(&fk.0);
             store.mesh.tick_gossip();
+            let _ = store.mesh.gc_stale_epochs(0);
             store.save()?;
 
             let _ = with_locked_llsc(&opts.state_path, |mon| {
@@ -1014,10 +1054,29 @@ fn canonicalize_best_effort(raw_path: &str) -> Option<String> {
     if let Ok(canon) = std::fs::canonicalize(p) {
         return Some(canon.to_string_lossy().to_string());
     }
-    let parent = p.parent()?;
-    let fname = p.file_name()?;
-    let canon_parent = std::fs::canonicalize(parent).ok()?;
-    Some(canon_parent.join(fname).to_string_lossy().to_string())
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = p;
+    loop {
+        let fname = cur.file_name()?;
+        tail.push(fname.to_os_string());
+        let parent = cur.parent()?;
+        if parent.as_os_str().is_empty() {
+            let mut cwd = std::env::current_dir()
+                .and_then(std::fs::canonicalize)
+                .ok()?;
+            for part in tail.into_iter().rev() {
+                cwd.push(part);
+            }
+            return Some(cwd.to_string_lossy().to_string());
+        }
+        if let Ok(mut canon_anc) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canon_anc.push(part);
+            }
+            return Some(canon_anc.to_string_lossy().to_string());
+        }
+        cur = parent;
+    }
 }
 
 /// ARM64 Load-Linked (`post-read`): record or refresh a compact file reservation in `<state>.llsc`
@@ -1068,7 +1127,7 @@ fn format_pre_edit_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
         .and_then(|p| canonicalize_best_effort(&p));
 
     let Ok(Some(warnings)) = with_try_locked_llsc(&opts.state_path, HOOK_LOCK_TIMEOUT, |mon| {
-        mon.check_pre_edit(&session_id, target_canon.as_deref())
+        mon.check_pre_edit(&session_id, &opts.agent_name, target_canon.as_deref())
     }) else {
         // Lock busy past 150 ms deadline or I/O error -> strict fail-open `{}`
         return "{}".to_string();
@@ -1117,7 +1176,7 @@ fn format_session_start_hook_output(opts: &CliOpts, stdin_payload: &str) -> Stri
         if active_contracts == 0 && active_files == 0 {
             return (None, false);
         }
-        let stale_n = mon.peek_session_stale_count(&session_id);
+        let stale_n = mon.peek_session_stale_count(&session_id, &opts.agent_name);
         let text = format!(
             "sense-mesh active: {} tracked files, {} contract mirrors, {} stale items for session '{}'.",
             active_files, active_contracts, stale_n, session_id
@@ -1152,8 +1211,11 @@ fn run_daemon(opts: &CliOpts) -> Result<(), String> {
         with_locked_store(&opts.state_path, |store| {
             let changed = store.refresh_file_bindings_from_disk();
             store.mesh.tick_gossip();
-            let _ = store.mesh.gc_stale_epochs(0);
-            if changed > 0 || !opts.state_path.exists() {
+            let gc = store.mesh.gc_stale_epochs(0);
+            let gc_dirty = gc.payloads_removed > 0
+                || gc.graph_docs_removed > 0
+                || gc.directory_lines_pruned > 0;
+            if changed > 0 || gc_dirty || !opts.state_path.exists() {
                 store.save()?;
             }
             Ok(())
@@ -1223,6 +1285,25 @@ fn print_usage() {
     eprintln!("  sense-mesh status [--state PATH] [--agent NAME]");
 }
 
+fn parse_or_exit(args: &[String]) -> CliOpts {
+    match parse_opts(args) {
+        Ok(Ok(opts)) => opts,
+        Ok(Err(ParseAction::Help)) => {
+            print_usage();
+            std::process::exit(0);
+        }
+        Ok(Err(ParseAction::Version)) => {
+            println!("sense-mesh {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        Err(msg) => {
+            eprintln!("sense-mesh error: {msg}");
+            print_usage();
+            std::process::exit(2);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -1231,8 +1312,14 @@ fn main() {
     };
 
     match cmd {
+        "--help" | "-h" => {
+            print_usage();
+        }
+        "--version" | "-V" => {
+            println!("sense-mesh {}", env!("CARGO_PKG_VERSION"));
+        }
         "mcp" => {
-            let opts = parse_opts(&args[1..]);
+            let opts = parse_or_exit(&args[1..]);
             if let Err(e) = run_mcp_stdio(&opts) {
                 eprintln!("sense-mesh mcp error: {e}");
                 std::process::exit(1);
@@ -1240,7 +1327,15 @@ fn main() {
         }
         "hook" => {
             let sub = args.get(1).map(String::as_str).unwrap_or("");
-            let opts = parse_opts(args.get(2..).unwrap_or(&[]));
+            if matches!(sub, "--help" | "-h") {
+                print_usage();
+                return;
+            }
+            if matches!(sub, "--version" | "-V") {
+                println!("sense-mesh {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            let opts = parse_or_exit(args.get(2..).unwrap_or(&[]));
             match sub {
                 "post-read" => {
                     let buf = read_stdin_if_piped();
@@ -1258,27 +1353,32 @@ fn main() {
                     let buf = read_stdin_if_piped();
                     println!("{}", format_session_start_hook_output(&opts, &buf));
                 }
-                _ => {
-                    // Fail-open on unknown hook subcommand.
-                    println!("{{}}");
+                other => {
+                    eprintln!("sense-mesh error: unknown hook subcommand '{other}'");
+                    print_usage();
+                    std::process::exit(2);
                 }
             }
         }
         "daemon" => {
-            let opts = parse_opts(&args[1..]);
+            let opts = parse_or_exit(&args[1..]);
             if let Err(e) = run_daemon(&opts) {
                 eprintln!("sense-mesh daemon error: {e}");
                 std::process::exit(1);
             }
         }
         "status" => {
-            let opts = parse_opts(&args[1..]);
+            let opts = parse_or_exit(&args[1..]);
             if let Err(e) = run_status(&opts) {
                 eprintln!("sense-mesh status error: {e}");
                 std::process::exit(1);
             }
         }
-        _ => print_usage(),
+        other => {
+            eprintln!("sense-mesh error: unknown subcommand '{other}'");
+            print_usage();
+            std::process::exit(2);
+        }
     }
 }
 
@@ -2064,5 +2164,270 @@ mod tests {
 
         cleanup_state(&state);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p0_1_mcp_agent_mirror_matches_ide_uuid_and_isolates_two_windows() {
+        let state = temp_path("p0_1_uuid_match");
+        let opts_a = base_opts(state.clone(), "svc-a", "core");
+        let opts_b = base_opts(state.clone(), "svc-b", "core");
+
+        // svc-a publishes contract, svc-b reads via MCP (no session UUID -> mirror saved under "svc-b")
+        let put1 = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mesh_put","arguments":{"fact_key":"api:order","text":"Order v1 uses total_cents:i64","scope":"public"}}}"#;
+        handle_jsonrpc_line(put1, &opts_a).unwrap();
+        let get_b = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mesh_get","arguments":{"query":"Order total_cents"}}}"#;
+        handle_jsonrpc_line(get_b, &opts_b).unwrap();
+
+        // svc-a supersedes contract
+        let put2 = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_put","arguments":{"fact_key":"api:order","text":"Order v2 uses total_minor:i64 + currency","scope":"public"}}}"#;
+        handle_jsonrpc_line(put2, &opts_a).unwrap();
+
+        // Window 1 of svc-b fires pre-edit with Antigravity UUID "uuid-1" -> MUST get 1-time deny `[STALE]`
+        let win1_in = r#"{"conversationId":"uuid-1","toolCall":{"name":"edit_file","args":{"Path":"handler.go"}}}"#;
+        let d1 = format_pre_edit_hook_output(&opts_b, win1_in);
+        assert!(d1.contains("\"decision\":\"deny\""), "uuid-1 must be denied, got: {d1}");
+        assert!(d1.contains("[STALE] api:order"), "missing [STALE], got: {d1}");
+        assert_eq!(format_pre_edit_hook_output(&opts_b, win1_in), "{}");
+
+        // Window 2 of the SAME agent svc-b fires pre-edit with "uuid-2" -> MUST ALSO independently get 1-time deny `[STALE]`!
+        let win2_in = r#"{"conversationId":"uuid-2","toolCall":{"name":"edit_file","args":{"Path":"client.go"}}}"#;
+        let d2 = format_pre_edit_hook_output(&opts_b, win2_in);
+        assert!(d2.contains("\"decision\":\"deny\""), "uuid-2 must also be denied, got: {d2}");
+        assert!(d2.contains("[STALE] api:order"), "missing [STALE] for uuid-2, got: {d2}");
+        assert_eq!(format_pre_edit_hook_output(&opts_b, win2_in), "{}");
+
+        cleanup_state(&state);
+    }
+
+    #[test]
+    fn p0_2_bound_file_dirty_skips_owner_and_preserves_alert_for_other_sessions() {
+        let state = temp_path("p0_2_bound_dirty");
+        let dir = std::env::temp_dir().join(format!(
+            "sense_mesh_p0_2_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let proto = dir.join("proto.go");
+        std::fs::write(&proto, b"package proto\nconst Ver = 1\n").unwrap();
+
+        let opts_owner = base_opts(state.clone(), "owner", "core");
+        let opts_peer1 = base_opts(state.clone(), "peer-1", "core");
+        let opts_peer2 = base_opts(state.clone(), "peer-2", "core");
+
+        // Owner binds contract proto:svc to proto.go
+        let put_req = JsonValue::obj(vec![
+            ("jsonrpc", JsonValue::Str("2.0".to_string())),
+            ("id", JsonValue::Int(1)),
+            ("method", JsonValue::Str("tools/call".to_string())),
+            (
+                "params",
+                JsonValue::obj(vec![
+                    ("name", JsonValue::Str("mesh_put".to_string())),
+                    (
+                        "arguments",
+                        JsonValue::obj(vec![
+                            ("fact_key", JsonValue::Str("proto:svc".to_string())),
+                            ("text", JsonValue::Str("proto v1".to_string())),
+                            ("scope", JsonValue::Str("public".to_string())),
+                            (
+                                "file_path",
+                                JsonValue::Str(proto.to_string_lossy().to_string()),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        handle_jsonrpc_line(&put_req.to_json_string(), &opts_owner).unwrap();
+
+        let hook_json = |sess: &str| {
+            JsonValue::obj(vec![
+                ("session_id", JsonValue::Str(sess.to_string())),
+                (
+                    "tool_input",
+                    JsonValue::obj(vec![(
+                        "file_path",
+                        JsonValue::Str(proto.to_string_lossy().to_string()),
+                    )]),
+                ),
+            ])
+            .to_json_string()
+        };
+
+        // Owner edits proto.go and runs post-edit -> its FileReservation is up-to-date.
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(&proto, b"package proto\nconst Ver = 2\nconst Mode = \"strict\"\n").unwrap();
+        assert_eq!(format_post_edit_hook_output(&opts_owner, &hook_json("S-owner")), "{}");
+
+        // Owner attempts another edit on proto.go -> MUST NOT get false `[BOUND FILE DIRTY]`!
+        assert_eq!(format_pre_edit_hook_output(&opts_owner, &hook_json("S-owner")), "{}");
+
+        // Peer 1 (no fresh FileReservation) edits proto.go -> gets 1-time `[BOUND FILE DIRTY]`, retry `{}`
+        let p1_deny = format_pre_edit_hook_output(&opts_peer1, &hook_json("S-peer-1"));
+        assert!(p1_deny.contains("[BOUND FILE DIRTY] proto:svc"), "got: {p1_deny}");
+        assert_eq!(format_pre_edit_hook_output(&opts_peer1, &hook_json("S-peer-1")), "{}");
+
+        // Peer 2 MUST ALSO get its own 1-time `[BOUND FILE DIRTY]` (global bound_hash was NOT clobbered!)
+        let p2_deny = format_pre_edit_hook_output(&opts_peer2, &hook_json("S-peer-2"));
+        assert!(p2_deny.contains("[BOUND FILE DIRTY] proto:svc"), "got: {p2_deny}");
+        assert_eq!(format_pre_edit_hook_output(&opts_peer2, &hook_json("S-peer-2")), "{}");
+
+        cleanup_state(&state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_3_nested_nonexistent_dirs_preserve_workspace_scope() {
+        let state = temp_path("p1_3_nested_dirs");
+        let base = std::env::temp_dir().join(format!(
+            "sense_mesh_p1_3_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let repo_a = base.join("repo_a");
+        let repo_b = base.join("repo_b");
+        std::fs::create_dir_all(repo_a.join(".git")).unwrap();
+        std::fs::create_dir_all(repo_b.join(".git")).unwrap();
+
+        let a_api = repo_a.join("api.go");
+        std::fs::write(&a_api, b"package api\nconst Limit = 10\n").unwrap();
+
+        let opts = base_opts(state.clone(), "dev", "team");
+        let hook_json = |p: &Path| {
+            JsonValue::obj(vec![
+                ("session_id", JsonValue::Str("S1".to_string())),
+                (
+                    "tool_input",
+                    JsonValue::obj(vec![(
+                        "file_path",
+                        JsonValue::Str(p.to_string_lossy().to_string()),
+                    )]),
+                ),
+            ])
+            .to_json_string()
+        };
+
+        assert_eq!(format_post_read_hook_output(&opts, &hook_json(&a_api)), "{}");
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(&a_api, b"package api\nconst Limit = 99\nconst Burst = 200\n").unwrap();
+
+        // New deeply nested nonexistent path in repo_b -> MUST return `{}` (0 cross-repo noise)
+        let b_deep = repo_b.join("new_sub/deep/file.go");
+        assert_eq!(format_pre_edit_hook_output(&opts, &hook_json(&b_deep)), "{}");
+
+        // New deeply nested nonexistent path in repo_a -> MUST fire 1-time deny for repo_a/api.go!
+        let a_deep = repo_a.join("new_sub/deep/file.go");
+        let deny = format_pre_edit_hook_output(&opts, &hook_json(&a_deep));
+        assert!(deny.contains("\"permissionDecision\":\"deny\""), "got: {deny}");
+        assert!(deny.contains("api.go"), "got: {deny}");
+
+        cleanup_state(&state);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p1_4_and_5_mcp_gc_prevents_state_bloat_and_daemon_once_shrinks_disk_state() {
+        let state = temp_path("p1_4_gc");
+        let opts = base_opts(state.clone(), "writer", "core");
+
+        // 500 overwrites of 5 keys through MCP -> shared_payloads <= 10 and state.smsh < 15 KB!
+        for i in 0..500usize {
+            let fk = format!("api:key:{}", i % 5);
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"mesh_put","arguments":{{"fact_key":"{}","text":"Contract revision {} with payload details","scope":"public"}}}}}}"#,
+                i + 1,
+                fk,
+                i
+            );
+            let r = handle_jsonrpc_line(&req, &opts).unwrap();
+            assert!(r.to_json_string().contains("\"isError\":false"));
+        }
+
+        let stats_resp = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":999,"method":"tools/call","params":{"name":"mesh_stats","arguments":{}}}"#,
+            &opts,
+        )
+        .unwrap();
+        let txt = match stats_resp.get("result").and_then(|r| r.get("content")) {
+            Some(JsonValue::Array(a)) => a
+                .first()
+                .and_then(|c| c.get("text"))
+                .and_then(JsonValue::as_str)
+                .unwrap(),
+            other => panic!("unexpected stats content: {other:?}"),
+        };
+        let st_json = parse_json(txt).unwrap();
+        let payloads = st_json.get("shared_payloads").and_then(JsonValue::as_u64).unwrap();
+        let file_bytes = std::fs::metadata(&state).unwrap().len();
+        assert!(payloads <= 10, "expected shared_payloads <= 10, got {payloads}");
+        assert!(
+            file_bytes < 15_000,
+            "expected state.smsh < 15 KB without bloat, got {file_bytes} bytes"
+        );
+
+        // P1 #5: create a bloated state on disk (bypassing MCP GC), then run `daemon --once` and verify shrink!
+        let bloated = temp_path("p1_5_daemon_gc");
+        with_locked_store(&bloated, |store| {
+            let author = store.ensure_agent("writer", "core")?;
+            for i in 0..200usize {
+                let fk_name = format!("k:{}", i % 4);
+                let fk = FactKey::from_name(&fk_name);
+                let txt = format!("Bloated old epoch {i} with repeated text content 0123456789abcdef");
+                let v = sense_mesh_core::hash_text_64(&txt);
+                let _ = store.mesh.write_named_with_lease(
+                    author,
+                    fk,
+                    Some(&fk_name),
+                    Scope::Public,
+                    &v,
+                    txt,
+                    None,
+                );
+                store.meta.fact_names.insert(fk.0, fk_name);
+            }
+            store.save()
+        })
+        .unwrap();
+        let before_bytes = std::fs::metadata(&bloated).unwrap().len();
+        let daemon_opts = base_opts(bloated.clone(), "writer", "core");
+        run_daemon(&daemon_opts).unwrap();
+        let after_bytes = std::fs::metadata(&bloated).unwrap().len();
+        assert!(
+            after_bytes < before_bytes / 2,
+            "expected daemon --once to shrink bloated state.smsh: before={before_bytes}, after={after_bytes}"
+        );
+
+        cleanup_state(&state);
+        cleanup_state(&bloated);
+    }
+
+    #[test]
+    fn p3_7_validation_warnings_and_cli_parsing() {
+        let state = temp_path("p3_7_val");
+        let opts = base_opts(state.clone(), "alice", "core");
+
+        // Empty / whitespace fact_key rejected
+        let empty_fk = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mesh_put","arguments":{"fact_key":"   ","text":"hello"}}}"#;
+        let r1 = handle_jsonrpc_line(empty_fk, &opts).unwrap().to_json_string();
+        assert!(r1.contains("\"isError\":true") && r1.contains("fact_key must not be empty"), "got: {r1}");
+
+        // mesh_verify when slot_updated == false includes helpful warning
+        let ver_miss = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mesh_verify","arguments":{"fact_key":"missing:key","epoch":1,"is_valid":true}}}"#;
+        let r2 = handle_jsonrpc_line(ver_miss, &opts).unwrap().to_json_string();
+        assert!(r2.contains("\\\"slot_updated\\\":false") && r2.contains("\\\"warning\\\""), "got: {r2}");
+
+        // CLI parser: --help, --version, and unknown flag error
+        assert!(matches!(
+            parse_opts(&["--help".to_string()]),
+            Ok(Err(ParseAction::Help))
+        ));
+        assert!(matches!(
+            parse_opts(&["-V".to_string()]),
+            Ok(Err(ParseAction::Version))
+        ));
+        assert!(parse_opts(&["--unknown-flag".to_string()]).is_err());
+
+        cleanup_state(&state);
     }
 }
