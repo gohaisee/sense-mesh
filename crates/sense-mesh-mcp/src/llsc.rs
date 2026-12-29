@@ -567,6 +567,19 @@ impl LlscMonitor {
         self.bound_files.retain(|b| b.fact_key_hash != fact_key_hash);
     }
 
+    fn has_fresh_reservation(
+        reservations: &[FileReservation],
+        session_id: &str,
+        canonical_path: &str,
+        fp: &FileFingerprint,
+    ) -> bool {
+        reservations.iter().any(|r| {
+            r.session_id == session_id
+                && r.canonical_path == canonical_path
+                && (r.content_hash == fp.content_hash || r.norm_code_hash == fp.norm_code_hash)
+        })
+    }
+
     fn get_session_shown(&self, session_id: &str, fact_key_hash: u64) -> (u64, u64) {
         self.session_shown
             .iter()
@@ -778,7 +791,13 @@ impl LlscMonitor {
                         m.bound_size = fp.file_size;
                         m.bound_hash = fp.content_hash;
                         dirty = true;
-                    } else if fp.content_hash != effective_shown_file_hash {
+                    } else if !Self::has_fresh_reservation(
+                        &self.file_reservations,
+                        session_id,
+                        &m.bound_canonical_path,
+                        &fp,
+                    ) && fp.content_hash != effective_shown_file_hash
+                    {
                         let shift = semantic_shift_pct(&m.bound_bit_key, &fp.bit_key);
                         if is_exact_session {
                             m.shown_file_hash = fp.content_hash;
@@ -843,13 +862,7 @@ impl LlscMonitor {
                 // If this session already has an up-to-date LL FileReservation for `tf`
                 // (e.g. owner just edited via post-edit or freshly re-read via post-read),
                 // do NOT emit `[BOUND FILE DIRTY]` and do NOT touch global `b.bound_hash`.
-                let session_has_fresh_res = self.file_reservations.iter().any(|r| {
-                    r.session_id == session_id
-                        && r.canonical_path == tf
-                        && (r.content_hash == fp.content_hash
-                            || r.norm_code_hash == fp.norm_code_hash)
-                });
-                if session_has_fresh_res {
+                if Self::has_fresh_reservation(&self.file_reservations, session_id, tf, &fp) {
                     continue;
                 }
                 let (_, prev_shown_fh) = self.get_session_shown(session_id, fk_hash);

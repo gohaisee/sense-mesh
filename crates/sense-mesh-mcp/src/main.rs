@@ -2430,4 +2430,106 @@ mod tests {
 
         cleanup_state(&state);
     }
+
+    #[test]
+    fn v123_contract_mirror_bound_file_skips_owner_self_deny_and_alerts_peer() {
+        let state = temp_path("v123_contract_mirror_owner");
+        let dir = temp_path("v123_repo");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let m0 = dir.join("m0.go");
+        let m1 = dir.join("m1.go");
+        std::fs::write(&m0, b"package auth\ntype Token struct { Sub string }\n").unwrap();
+        std::fs::write(&m1, b"package auth\nfunc Validate() bool { return true }\n").unwrap();
+
+        let opts_auth = base_opts(state.clone(), "win-auth", "core");
+        let opts_billing = base_opts(state.clone(), "win-billing", "core");
+
+        // 1. win-auth publishes proto:auth bound to m0.go
+        let put = JsonValue::obj(vec![
+            ("jsonrpc", JsonValue::Str("2.0".to_string())),
+            ("id", JsonValue::Int(1)),
+            ("method", JsonValue::Str("tools/call".to_string())),
+            (
+                "params",
+                JsonValue::obj(vec![
+                    ("name", JsonValue::Str("mesh_put".to_string())),
+                    (
+                        "arguments",
+                        JsonValue::obj(vec![
+                            ("fact_key", JsonValue::Str("proto:auth".to_string())),
+                            ("text", JsonValue::Str("Token uses Sub string for auth".to_string())),
+                            ("scope", JsonValue::Str("public".to_string())),
+                            ("file_path", JsonValue::Str(m0.to_string_lossy().to_string())),
+                        ]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json_string();
+        assert!(!handle_jsonrpc_line(&put, &opts_auth).unwrap().to_json_string().contains("\"isError\":true"));
+
+        // 2. Both win-auth (creating its own ContractMirror on proto:auth!) and win-billing call mesh_get
+        let get_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mesh_get","arguments":{"query":"proto:auth Token","top_k":3}}}"#;
+        let r_auth = handle_jsonrpc_line(get_req, &opts_auth).unwrap().to_json_string();
+        assert!(r_auth.contains("proto:auth"), "win-auth mesh_get should match proto:auth: {r_auth}");
+        let r_bill = handle_jsonrpc_line(get_req, &opts_billing).unwrap().to_json_string();
+        assert!(r_bill.contains("proto:auth"), "win-billing mesh_get should match proto:auth: {r_bill}");
+
+        // 3. win-auth (conv-auth) edits m0.go and triggers post-edit
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&m0, b"package auth\ntype Token struct { Sub string; TenantID int64 }\n").unwrap();
+        let post_edit_m0 = JsonValue::obj(vec![
+            ("conversationId", JsonValue::Str("conv-auth".to_string())),
+            (
+                "toolCall",
+                JsonValue::obj(vec![(
+                    "args",
+                    JsonValue::obj(vec![("Path", JsonValue::Str(m0.to_string_lossy().to_string()))]),
+                )]),
+            ),
+        ])
+        .to_json_string();
+        assert_eq!(format_post_read_hook_output(&opts_auth, &post_edit_m0), "{}");
+
+        // 4. conv-auth edits m1.go -> MUST return `{}` (0 self-deny from ContractMirror Block 2!)
+        let pre_edit_auth_m1 = JsonValue::obj(vec![
+            ("conversationId", JsonValue::Str("conv-auth".to_string())),
+            (
+                "toolCall",
+                JsonValue::obj(vec![(
+                    "args",
+                    JsonValue::obj(vec![("Path", JsonValue::Str(m1.to_string_lossy().to_string()))]),
+                )]),
+            ),
+        ])
+        .to_json_string();
+        let out_auth = format_pre_edit_hook_output(&opts_auth, &pre_edit_auth_m1);
+        assert_eq!(
+            out_auth, "{}",
+            "owner conv-auth must NOT get false self-deny on ContractMirror bound file: {out_auth}"
+        );
+
+        // 5. Peer win-billing (conv-billing, never re-read m0.go) edits m1.go -> MUST get 1-time deny!
+        let pre_edit_bill_m1 = JsonValue::obj(vec![
+            ("conversationId", JsonValue::Str("conv-billing".to_string())),
+            (
+                "toolCall",
+                JsonValue::obj(vec![(
+                    "args",
+                    JsonValue::obj(vec![("Path", JsonValue::Str(m1.to_string_lossy().to_string()))]),
+                )]),
+            ),
+        ])
+        .to_json_string();
+        let out_bill_1 = format_pre_edit_hook_output(&opts_billing, &pre_edit_bill_m1);
+        assert!(
+            out_bill_1.contains("\"decision\":\"deny\"") && out_bill_1.contains("[FILE CHANGED] proto:auth"),
+            "peer conv-billing must receive 1-time [FILE CHANGED] deny for proto:auth: {out_bill_1}"
+        );
+        let out_bill_2 = format_pre_edit_hook_output(&opts_billing, &pre_edit_bill_m1);
+        assert_eq!(out_bill_2, "{}", "2nd attempt by conv-billing must pass");
+
+        cleanup_state(&state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
