@@ -52,14 +52,14 @@ In Claude Code, MCP servers and lifecycle hooks live in two separate config file
 }
 ```
 
-2. **`.claude/settings.json`** (zero-effort `LL/SC` hooks; auto-detects Claude Code `tool_input` and Antigravity `toolCall`, or pass `--format claude|antigravity`):
+2. **`.claude/settings.json`** (zero-effort `LL/SC` hooks; auto-detects Claude Code `tool_input` and Antigravity `toolCall`, or pass `--format claude|antigravity`; in Antigravity use `PostToolUse` matcher `"read_file|edit_file|write_file"`):
 
 ```json
 {
   "hooks": {
     "PostToolUse": [
       {
-        "matcher": "Read",
+        "matcher": "Read|Edit|Write",
         "hooks": [
           { "type": "command", "command": "sense-mesh hook post-read --agent worker-1" }
         ]
@@ -86,7 +86,7 @@ In Claude Code, MCP servers and lifecycle hooks live in two separate config file
 
 ### 1-Time `deny` Semantics & Honest Limitations
 
-- **1-time `deny`, never an infinite loop**: When a read file or contract changes on disk, `pre-edit` returns a single `deny` (`permissionDecision: "deny"` for Claude Code, `decision: "deny"` for Antigravity) listing the exact stale item and `semantic_shift %`, then marks that exact hash/epoch as shown for the current `session_id`. Re-reading refreshes the reservation (`post-read`), and retrying the edit returns `{}`.
+- **1-time `deny`, never an infinite loop**: When a read file in the active repository or a mirrored MESI contract changes on disk, `pre-edit` returns a single `deny` (`permissionDecision: "deny"` for Claude Code, `decision: "deny"` for Antigravity) listing the exact stale item and `semantic_shift %`, then marks that exact hash/epoch as shown for the current `session_id`. Re-reading or completing your own edit refreshes the reservation (`post-read` / `post-edit`), and retrying the edit returns `{}`. Raw file reservations are scoped to the target file's git root (0 cross-repo noise), while explicit `mesh_get` MESI contracts remain cross-repo for multi-service API/schema changes.
 - **Fail-open under contention**: All hooks (`post-read`, `pre-edit`, `session-start`) use non-blocking `try_lock()` polling with a hard **150 ms** deadline and emit `{}` if another process holds the lock.
 - **Identity pinning & bounds**: When `sense-mesh mcp` is started with explicit `--agent` / `--group`, caller arguments cannot spoof another identity unless `--allow-agent-override` is passed. Payloads are strictly capped at `65,536` bytes (`isError: true` above the limit).
 - **When it ties with plain re-reading**: On small 2-3 file tasks where an agent defensively re-reads every file before editing, plain re-reading catches local changes too. `LL/SC` pays off in multi-turn / multi-file sessions where agents reuse Step 1 context (where compiler and unit tests still pass against stale v1 constants) and in cross-service MESI contracts. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the live subagent A/B results.
