@@ -626,3 +626,80 @@ fn query_agent_text_matches_fact_key_name_at_rank_one() {
         "returned payload must stay pure without key prefix"
     );
 }
+
+#[test]
+fn p2_6_query_agent_text_expands_2hop_from_directory_bm25_with_fail_closed_acl() {
+    let cfg = MeshConfig {
+        coherence_mode: CoherenceMode::DirectoryPush,
+        enable_2hop: true,
+        ..MeshConfig::default()
+    };
+    let mut m = SenseMesh::new(cfg);
+
+    let alice = m.add_agent(GroupId(1)).unwrap(); // team_a
+    let bob = m.add_agent(GroupId(2)).unwrap(); // team_b (empty L1 cache!)
+
+    let fk_h1 = k("g:h1");
+    let fk_h2_pub = k("g:h2_pub");
+    let fk_h2_priv = k("g:h2_priv");
+    let fk_h2_grp = k("g:h2_grp");
+
+    let t1 = "Service svc_alpha publishes checkout events to queue_bridge_77.";
+    let t2_pub = "Bridge queue_bridge_77 requires PUBLIC_SCHEMA_V9 envelope format.";
+    let t2_priv = "Bridge queue_bridge_77 private key PRIVATE_SECRET_ALPHA.";
+    let t2_grp = "Bridge queue_bridge_77 internal team_a token GROUP_SECRET_TEAM_A.";
+
+    m.write_named_with_lease(alice, fk_h1, Some("g:h1"), P, &hash_text_64(t1), t1, None)
+        .unwrap();
+    m.write_named_with_lease(
+        alice,
+        fk_h2_pub,
+        Some("g:h2_pub"),
+        P,
+        &hash_text_64(t2_pub),
+        t2_pub,
+        None,
+    )
+    .unwrap();
+    m.write_named_with_lease(
+        alice,
+        fk_h2_priv,
+        Some("g:h2_priv"),
+        Scope::Private,
+        &hash_text_64(t2_priv),
+        t2_priv,
+        None,
+    )
+    .unwrap();
+    m.write_named_with_lease(
+        alice,
+        fk_h2_grp,
+        Some("g:h2_grp"),
+        Scope::Group(GroupId(1)),
+        &hash_text_64(t2_grp),
+        t2_grp,
+        None,
+    )
+    .unwrap();
+
+    // bob has empty L1 slots (no tick_gossip yet!) and queries via query_agent_text (MCP mesh_get)
+    let hits = m
+        .query_agent_text(bob, "What does svc_alpha require?", 5)
+        .unwrap();
+
+    assert!(
+        hits.iter().any(|h| h.fact_key == fk_h1 && !h.via_2hop),
+        "expected 1-hop hit g:h1, got {:?}",
+        hits
+    );
+    assert!(
+        hits.iter().any(|h| h.fact_key == fk_h2_pub && h.via_2hop),
+        "expected 2-hop hit g:h2_pub via queue_bridge_77, got {:?}",
+        hits
+    );
+    assert!(
+        !hits.iter().any(|h| h.fact_key == fk_h2_priv || h.fact_key == fk_h2_grp),
+        "private/group secrets must NEVER leak via 2-hop, got {:?}",
+        hits
+    );
+}

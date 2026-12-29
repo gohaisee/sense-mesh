@@ -2944,6 +2944,88 @@ impl SenseMesh {
                 .then_with(|| b.epoch.cmp(&a.epoch))
                 .then_with(|| a.fact_key.cmp(&b.fact_key))
         });
+
+        // 5. Optional 2-hop associative expansion anchored on top accepted 1-hop hits (including
+        // fresh BM25 hits from Directory when the reader's L1 cache is empty), strictly under
+        // fail-closed ScopePolicy, MESI tombstones, liveness, and trust quarantine gates.
+        if self.cfg.enable_2hop && !out.is_empty() {
+            let mut graph_anchors: Vec<(u32, f32)> = Vec::with_capacity(4);
+            for h in &out {
+                if graph_anchors.len() >= 4 {
+                    break;
+                }
+                if h.via_2hop || h.scope == Scope::Private {
+                    continue;
+                }
+                if let Some(doc_id) = self.graph.doc_id_of(h.fact_key, h.epoch, h.origin) {
+                    graph_anchors.push((doc_id, h.score.max(0.05)));
+                }
+            }
+            if !graph_anchors.is_empty() {
+                let anchor_cap = out.first().map_or(0.05, |h| (h.score * 0.85).max(0.005));
+                let expand_window = 32usize.max(top_k.saturating_mul(8));
+                let expanded = self.graph.expand(&graph_anchors, expand_window);
+                let mut accepted_2hop = 0usize;
+                for (fk, ep, origin, scope, hop_score) in expanded {
+                    if !ScopePolicy::can_traverse_2hop(&reader_identity, origin, scope) {
+                        self.scope_audit.blocked_2hop =
+                            self.scope_audit.blocked_2hop.saturating_add(1);
+                        continue;
+                    }
+                    if self.cfg.enable_mesi && self.agents[ai].tombstones.is_stale(fk, ep) {
+                        continue;
+                    }
+                    if self.cfg.enable_trust
+                        && origin != reader
+                        && (self.agents[ai].trust.is_peer_quarantined(origin)
+                            || self.agents[ai].local_refuted.is_stale(fk, ep))
+                    {
+                        filtered_keys.insert(fk);
+                        continue;
+                    }
+                    if out.iter().any(|h| h.fact_key == fk) {
+                        continue;
+                    }
+                    if let Some(line) = self.directory.get(fk)
+                        && (line.retracted || line.current_epoch != ep || line.owner != origin)
+                    {
+                        continue;
+                    }
+                    if let Some(payload) = self.payloads.fetch(
+                        &reader_identity,
+                        fk,
+                        ep,
+                        origin,
+                        &mut self.scope_audit,
+                    ) {
+                        let sc = (hop_score * 0.05).clamp(0.005, anchor_cap);
+                        out.push(MeshQueryHit {
+                            fact_key: fk,
+                            epoch: ep,
+                            origin,
+                            scope,
+                            mesi_state: MesiState::Shared,
+                            score: sc,
+                            payload,
+                            via_2hop: true,
+                        });
+                        accepted_2hop += 1;
+                        if accepted_2hop >= 3 {
+                            break;
+                        }
+                    }
+                }
+                if accepted_2hop > 0 {
+                    out.sort_by(|a, b| {
+                        b.score
+                            .total_cmp(&a.score)
+                            .then_with(|| b.epoch.cmp(&a.epoch))
+                            .then_with(|| a.fact_key.cmp(&b.fact_key))
+                    });
+                }
+            }
+        }
+
         out.truncate(top_k);
         let tick_u32 = self.tick as u32;
         for h in &out {
