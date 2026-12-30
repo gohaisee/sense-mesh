@@ -354,11 +354,7 @@ pub fn is_ephemeral_or_generated_path(path: &str) -> bool {
         "/var/folders/",
         "/private/var/folders/",
     ];
-    if TEMP_PREFIXES.iter().any(|p| norm.starts_with(p)) && !has_git_ancestor(Path::new(path)) {
-        return true;
-    }
-
-    false
+    TEMP_PREFIXES.iter().any(|p| norm.starts_with(p)) && !has_git_ancestor(Path::new(path))
 }
 
 /// Resolve the repository/workspace root for `path` by walking up from its parent directory
