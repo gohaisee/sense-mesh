@@ -290,6 +290,77 @@ pub fn semantic_shift_pct(old_bk: &[u8; BIT_KEY_BYTES], new_bk: &[u8; BIT_KEY_BY
     (1.0 - sim).clamp(0.0, 1.0) * 100.0
 }
 
+/// Return `true` if `path` (or one of its ancestors) resides inside a git repository (`.git`).
+fn has_git_ancestor(path: &Path) -> bool {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.join(".git").exists() {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+/// Deterministic filter for ephemeral, generated, or machine-written artifact paths that should
+/// never trigger stale-read denies from raw `post-read` / `post-edit` LL reservations unless
+/// explicitly bound via `mesh_put(..., file_path)`.
+pub fn is_ephemeral_or_generated_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+
+    // 1. Always-ephemeral or generated directory segments (even inside a git workspace).
+    const GENERATED_SEGMENTS: &[&str] = &[
+        "/.review-tree/",
+        "/.git/",
+        "/target/",
+        "/node_modules/",
+        "/dist/",
+        "/build/",
+        "/.next/",
+        "/.cache/",
+        "/.pytest_cache/",
+        "/.ruff_cache/",
+        "/.gemini/antigravity-cli/brain/",
+    ];
+    for seg in GENERATED_SEGMENTS {
+        if norm.contains(seg) {
+            return true;
+        }
+    }
+    for comp in norm.split('/') {
+        if comp.starts_with(".basal") || comp.starts_with(".sense") {
+            return true;
+        }
+    }
+
+    // 2. Generated coverage, profile, log, temp, and lock files.
+    if let Some(fname) = norm.rsplit('/').next() {
+        let lower = fname.to_ascii_lowercase();
+        if lower == "coverage.out"
+            || lower.ends_with(".cov")
+            || lower.ends_with(".prof")
+            || lower.ends_with(".log")
+            || lower.ends_with(".tmp")
+            || lower.ends_with(".lock")
+        {
+            return true;
+        }
+    }
+
+    // 3. OS scratch/temp prefixes outside any git workspace.
+    const TEMP_PREFIXES: &[&str] = &[
+        "/tmp/",
+        "/private/tmp/",
+        "/var/folders/",
+        "/private/var/folders/",
+    ];
+    if TEMP_PREFIXES.iter().any(|p| norm.starts_with(p)) && !has_git_ancestor(Path::new(path)) {
+        return true;
+    }
+
+    false
+}
+
 /// Resolve the repository/workspace root for `path` by walking up from its parent directory
 /// to the nearest ancestor containing `.git` (file or directory). Falls back to `path.parent()`
 /// (or `path` itself if it has no parent).
@@ -355,7 +426,29 @@ impl LlscMonitor {
         self.seq
     }
 
-    pub fn record_file_read(&mut self, session_id: &str, canonical_path: &str, fp: &FileFingerprint) {
+    fn is_explicitly_bound(&self, canonical_path: &str) -> bool {
+        self.bound_files
+            .iter()
+            .any(|b| b.bound_canonical_path == canonical_path)
+            || self
+                .contract_mirrors
+                .iter()
+                .any(|m| m.bound_canonical_path == canonical_path)
+    }
+
+    /// Record or refresh a raw LL `FileReservation`. Returns `true` if state changed.
+    /// Skips ephemeral/generated artifact paths unless explicitly bound to a contract.
+    pub fn record_file_read(
+        &mut self,
+        session_id: &str,
+        canonical_path: &str,
+        fp: &FileFingerprint,
+    ) -> bool {
+        if is_ephemeral_or_generated_path(canonical_path)
+            && !self.is_explicitly_bound(canonical_path)
+        {
+            return false;
+        }
         let seq = self.next_seq();
         if let Some(existing) = self
             .file_reservations
@@ -369,7 +462,7 @@ impl LlscMonitor {
             existing.bit_key = fp.bit_key;
             existing.shown_hash = 0;
             existing.last_seq = seq;
-            return;
+            return true;
         }
         if self.file_reservations.len() >= MAX_FILE_RESERVATIONS
             && let Some((evict_idx, _)) = self
@@ -391,6 +484,7 @@ impl LlscMonitor {
             shown_hash: 0,
             last_seq: seq,
         });
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -642,6 +736,28 @@ impl LlscMonitor {
         let mut warnings = Vec::new();
         let mut dirty = false;
         let target_scope = target_canonical_file.map(|tf| workspace_scope_for(Path::new(tf)));
+
+        // Auto-prune any stale ephemeral/generated raw file reservations (e.g. `.review-tree/`)
+        // loaded from older `.llsc` files, preserving any explicitly contract-bound paths.
+        let before_res = self.file_reservations.len();
+        let bound_paths: Vec<String> = self
+            .bound_files
+            .iter()
+            .map(|b| b.bound_canonical_path.clone())
+            .chain(
+                self.contract_mirrors
+                    .iter()
+                    .filter(|m| !m.bound_canonical_path.is_empty())
+                    .map(|m| m.bound_canonical_path.clone()),
+            )
+            .collect();
+        self.file_reservations.retain(|r| {
+            !is_ephemeral_or_generated_path(&r.canonical_path)
+                || bound_paths.iter().any(|bp| bp == &r.canonical_path)
+        });
+        if self.file_reservations.len() != before_res {
+            dirty = true;
+        }
 
         // 1. File LL Reservations for this session (zero-effort auto-tracking via post-read/post-edit).
         // When `target_canonical_file` is known, scope raw file reservations to the same workspace
@@ -908,6 +1024,11 @@ impl LlscMonitor {
             if r.session_id != session_id {
                 continue;
             }
+            if is_ephemeral_or_generated_path(&r.canonical_path)
+                && !self.is_explicitly_bound(&r.canonical_path)
+            {
+                continue;
+            }
             if let Some((mtime_ns, file_size)) = file_meta_stat(Path::new(&r.canonical_path))
                 && (mtime_ns != r.mtime_ns || file_size != r.file_size)
             {
@@ -1154,13 +1275,30 @@ impl LlscMonitor {
             }
         }
 
-        Some(Self {
+        // Drop any previously saved ephemeral/generated raw file reservations unless explicitly bound.
+        let mut mon = Self {
             seq,
             file_reservations,
             contract_mirrors,
             bound_files,
             session_shown,
-        })
+        };
+        let bound_paths: Vec<String> = mon
+            .bound_files
+            .iter()
+            .map(|b| b.bound_canonical_path.clone())
+            .chain(
+                mon.contract_mirrors
+                    .iter()
+                    .filter(|m| !m.bound_canonical_path.is_empty())
+                    .map(|m| m.bound_canonical_path.clone()),
+            )
+            .collect();
+        mon.file_reservations.retain(|r| {
+            !is_ephemeral_or_generated_path(&r.canonical_path)
+                || bound_paths.iter().any(|bp| bp == &r.canonical_path)
+        });
+        Some(mon)
     }
 }
 

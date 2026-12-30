@@ -1096,8 +1096,8 @@ fn format_post_read_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
     let canon_str = canon.to_string_lossy().to_string();
 
     let _ = with_try_locked_llsc(&opts.state_path, HOOK_LOCK_TIMEOUT, |mon| {
-        mon.record_file_read(&session_id, &canon_str, &fp);
-        ((), true)
+        let changed = mon.record_file_read(&session_id, &canon_str, &fp);
+        ((), changed)
     });
     "{}".to_string()
 }
@@ -1561,8 +1561,14 @@ mod tests {
     #[test]
     fn zero_effort_llsc_post_read_and_pre_edit_ignores_touch_and_whitespace() {
         let state = temp_path("llsc_zero_effort");
-        let f_ws = temp_path("ws_only_file");
-        let f_code = temp_path("semantic_code_file");
+        let repo = std::env::temp_dir().join(format!(
+            "sense_mesh_zero_effort_repo_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let f_ws = repo.join("ws_only_file.rs");
+        let f_code = repo.join("semantic_code_file.rs");
         std::fs::write(&f_ws, b"pub fn helper() -> u32 {\n    42\n}\n").unwrap();
         std::fs::write(
             &f_code,
@@ -1655,8 +1661,7 @@ mod tests {
         assert_eq!(format_pre_edit_hook_output(&opts, &agy_in), "{}");
 
         cleanup_state(&state);
-        let _ = std::fs::remove_file(&f_ws);
-        let _ = std::fs::remove_file(&f_code);
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
@@ -2531,5 +2536,86 @@ mod tests {
 
         cleanup_state(&state);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v124_ephemeral_review_tree_ignored_while_real_go_conflict_denies() {
+        let state = temp_path("v124_review_tree_filter");
+        let repo = std::env::temp_dir().join(format!(
+            "sense_mesh_v124_repo_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join(".review-tree/nodes")).unwrap();
+        std::fs::create_dir_all(repo.join("internal/server")).unwrap();
+
+        let review_json = repo.join(".review-tree/nodes/code.static.json");
+        let cov_out = repo.join("coverage.out");
+        let server_go = repo.join("internal/server/server.go");
+        std::fs::write(&review_json, b"{\"status\":\"PASS\",\"count\":1}\n").unwrap();
+        std::fs::write(&cov_out, b"mode: atomic\n").unwrap();
+        std::fs::write(&server_go, b"package server\nfunc Handle() int { return 200 }\n").unwrap();
+
+        let opts = base_opts(state.clone(), "dev", "core");
+        let agy_hook = |sess: &str, path: &Path| {
+            JsonValue::obj(vec![
+                ("conversationId", JsonValue::Str(sess.to_string())),
+                (
+                    "toolCall",
+                    JsonValue::obj(vec![(
+                        "args",
+                        JsonValue::obj(vec![("Path", JsonValue::Str(path.to_string_lossy().to_string()))]),
+                    )]),
+                ),
+            ])
+            .to_json_string()
+        };
+
+        // 1. Session S1 reads .review-tree/nodes/code.static.json, coverage.out, and internal/server/server.go
+        assert_eq!(format_post_read_hook_output(&opts, &agy_hook("S1", &review_json)), "{}");
+        assert_eq!(format_post_read_hook_output(&opts, &agy_hook("S1", &cov_out)), "{}");
+        assert_eq!(format_post_read_hook_output(&opts, &agy_hook("S1", &server_go)), "{}");
+
+        // 2. go-verify regenerates .review-tree/nodes/code.static.json and coverage.out
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(&review_json, b"{\"status\":\"FAIL\",\"count\":99,\"extra\":true}\n").unwrap();
+        std::fs::write(&cov_out, b"mode: atomic\npkg/a.go:1.1,2.2 1 1\n").unwrap();
+
+        // 3. S1 edits internal/server/server.go -> MUST return `{}` (0 false denies on .review-tree / coverage.out!)
+        assert_eq!(
+            format_pre_edit_hook_output(&opts, &agy_hook("S1", &server_go)),
+            "{}",
+            "ephemeral .review-tree or coverage.out must never block editing server.go"
+        );
+
+        // 4. Session S2 modifies internal/server/server.go (and fires post-edit) -> S1 MUST get 1-time deny!
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(
+            &server_go,
+            b"package server\nfunc Handle() int { return 503 }\nfunc Health() bool { return true }\n",
+        )
+        .unwrap();
+        assert_eq!(format_post_edit_hook_output(&opts, &agy_hook("S2", &server_go)), "{}");
+
+        let deny = format_pre_edit_hook_output(&opts, &agy_hook("S1", &server_go));
+        assert!(
+            deny.contains("\"decision\":\"deny\"") && deny.contains("server.go"),
+            "real parallel modification of server.go must still trigger 1-time deny: {deny}"
+        );
+        assert_eq!(format_pre_edit_hook_output(&opts, &agy_hook("S1", &server_go)), "{}");
+
+        // 5. Verify direct unit checks of is_ephemeral_or_generated_path
+        assert!(crate::llsc::is_ephemeral_or_generated_path("/work/svc/.review-tree/nodes/tests.run.json"));
+        assert!(crate::llsc::is_ephemeral_or_generated_path("/work/svc/target/release/app"));
+        assert!(crate::llsc::is_ephemeral_or_generated_path("/work/svc/node_modules/pkg/index.js"));
+        assert!(crate::llsc::is_ephemeral_or_generated_path("/work/svc/.basal/state.wal"));
+        assert!(crate::llsc::is_ephemeral_or_generated_path("/work/svc/.sense/snap.ssnp"));
+        assert!(crate::llsc::is_ephemeral_or_generated_path("/work/svc/debug.log"));
+        assert!(crate::llsc::is_ephemeral_or_generated_path("/tmp/loose_scratch_file.txt"));
+        assert!(!crate::llsc::is_ephemeral_or_generated_path("/work/svc/internal/server/server.go"));
+
+        cleanup_state(&state);
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }
