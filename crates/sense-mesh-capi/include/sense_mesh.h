@@ -1,5 +1,5 @@
 /*
- * sense-mesh C-ABI header (v1.2.4)
+ * sense-mesh C-ABI header (v1.2.5)
  * License: MIT
  *
  * Embeds coherent 1.58-bit swarm memory into Unity (C# P/Invoke), Unreal (C++),

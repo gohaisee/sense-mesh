@@ -1104,9 +1104,77 @@ fn format_post_read_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
 
 /// Refresh the current session's own LL reservation after `Edit`/`Write` (`post-edit`) so
 /// self-edits never trigger false stale-read denies for the editing session while other
-/// sessions still receive 1-time `deny` on the modified file. Always fails open with `{}`.
+/// sessions still receive 1-time `deny` on the modified file AND on downstream cross-file
+/// callers resolved via optional external causal graph helper (`SENSE_MESH_CAUSAL_BIN` or
+/// `~/.local/bin/scalpel`). Always fails open with `{}`.
 fn format_post_edit_hook_output(opts: &CliOpts, stdin_payload: &str) -> String {
-    format_post_read_hook_output(opts, stdin_payload)
+    let parsed = parse_json(stdin_payload).ok();
+    let Some(raw_path) = parsed.as_ref().and_then(extract_hook_file_path) else {
+        return "{}".to_string();
+    };
+    let Ok(canon) = std::fs::canonicalize(&raw_path) else {
+        return "{}".to_string();
+    };
+    let Some(fp) = fingerprint_file(&canon) else {
+        return "{}".to_string();
+    };
+    let session_id = extract_hook_session_id(opts, parsed.as_ref());
+    let canon_str = canon.to_string_lossy().to_string();
+    let callers = query_external_causal_callers(&canon_str);
+
+    let _ = with_try_locked_llsc(&opts.state_path, HOOK_LOCK_TIMEOUT, |mon| {
+        let c1 = mon.record_file_read(&session_id, &canon_str, &fp);
+        let c2 = mon.record_causal_impacts(&session_id, &canon_str, fp.content_hash, &callers);
+        ((), c1 || c2)
+    });
+    "{}".to_string()
+}
+
+fn query_external_causal_callers(canonical_file: &str) -> Vec<(String, String)> {
+    if crate::llsc::is_ephemeral_or_generated_path(canonical_file) {
+        return Vec::new();
+    }
+    let helper_bin = if let Ok(explicit) = std::env::var("SENSE_MESH_CAUSAL_BIN") {
+        let t = explicit.trim();
+        if t.is_empty() {
+            return Vec::new();
+        }
+        std::path::PathBuf::from(t)
+    } else if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        std::path::PathBuf::from(home).join(".local/bin/scalpel")
+    } else {
+        return Vec::new();
+    };
+    if !helper_bin.is_file() {
+        return Vec::new();
+    }
+    let Ok(out) = std::process::Command::new(&helper_bin)
+        .args(["affected-callers", "--file", canonical_file])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut callers = Vec::new();
+    for line in text.lines().take(24) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (path_part, sym_part) = trimmed.split_once('\t').unwrap_or((trimmed, ""));
+        if !path_part.is_empty() {
+            let canon_caller = std::fs::canonicalize(path_part)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| path_part.to_string());
+            callers.push((canon_caller, sym_part.trim().to_string()));
+        }
+    }
+    callers
 }
 
 /// ARM64 Store-Conditional (`pre-edit`): inspect ONLY `<state>.llsc` for the active session
@@ -2614,6 +2682,73 @@ mod tests {
         assert!(crate::llsc::is_ephemeral_or_generated_path("/work/svc/debug.log"));
         assert!(crate::llsc::is_ephemeral_or_generated_path("/tmp/loose_scratch_file.txt"));
         assert!(!crate::llsc::is_ephemeral_or_generated_path("/work/svc/internal/server/server.go"));
+
+        cleanup_state(&state);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn v125_cross_file_causal_guard_catches_caller_in_other_session() {
+        let state = temp_path("v125_causal_guard");
+        let repo = std::env::temp_dir().join(format!(
+            "sense_mesh_v125_causal_repo_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("internal/repo")).unwrap();
+        std::fs::create_dir_all(repo.join("internal/service")).unwrap();
+
+        let order_go = repo.join("internal/repo/order.go");
+        let checkout_go = repo.join("internal/service/checkout.go");
+        std::fs::write(&order_go, b"package repo\nfunc GetOrder(id string) int { return 1 }\n").unwrap();
+        std::fs::write(&checkout_go, b"package service\nfunc Checkout() int { return 1 }\n").unwrap();
+
+        let canon_order = std::fs::canonicalize(&order_go).unwrap().to_string_lossy().to_string();
+        let canon_checkout = std::fs::canonicalize(&checkout_go).unwrap().to_string_lossy().to_string();
+        let fp_order = fingerprint_file(std::path::Path::new(&canon_order)).unwrap();
+
+        // Simulate Session S1 editing `order.go` which propagates causal impact onto `checkout.go`
+        crate::llsc::with_locked_llsc(&state, |mon| {
+            let c1 = mon.record_file_read("win-1", &canon_order, &fp_order);
+            let c2 = mon.record_causal_impacts(
+                "win-1",
+                &canon_order,
+                fp_order.content_hash,
+                &[(canon_checkout.clone(), "GetOrder".to_string())],
+            );
+            ((), c1 || c2)
+        })
+        .unwrap();
+
+        let opts = base_opts(state.clone(), "svc-order", "korpu");
+        let agy_hook = |conv: &str, p: &str| -> String {
+            format!(
+                "{{\"conversationId\":\"{conv}\",\"toolCall\":{{\"name\":\"edit_file\",\"args\":{{\"Path\":\"{p}\"}}}}}}"
+            )
+        };
+
+        // 1. Editor itself (win-1) editing `checkout.go` -> 0 self-warning (`{}`)
+        assert_eq!(format_pre_edit_hook_output(&opts, &agy_hook("win-1", &canon_checkout)), "{}");
+
+        // 2. Sibling session (win-2) editing `checkout.go` WITHOUT having read the updated `order.go`
+        // -> MUST receive 1-time `[CAUSAL UPSTREAM CHANGED]` deny!
+        let deny = format_pre_edit_hook_output(&opts, &agy_hook("win-2", &canon_checkout));
+        assert!(
+            deny.contains("\"decision\":\"deny\"")
+                && deny.contains("[CAUSAL UPSTREAM CHANGED]")
+                && deny.contains("GetOrder"),
+            "expected cross-file causal deny for win-2, got: {deny}"
+        );
+
+        // 3. Immediate retry by win-2 -> `{}` (strict 1-time warning, never deadlocks)
+        assert_eq!(format_pre_edit_hook_output(&opts, &agy_hook("win-2", &canon_checkout)), "{}");
+
+        // 4. Another sibling session (win-3) reads the fresh `order.go` FIRST, then edits `checkout.go`
+        // -> 0 false denies (`{}`)!
+        assert_eq!(format_post_read_hook_output(&opts, &agy_hook("win-3", &canon_order)), "{}");
+        assert_eq!(format_pre_edit_hook_output(&opts, &agy_hook("win-3", &canon_checkout)), "{}");
 
         cleanup_state(&state);
         let _ = std::fs::remove_dir_all(&repo);

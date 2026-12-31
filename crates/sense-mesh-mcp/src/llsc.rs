@@ -20,6 +20,7 @@ const MAX_FILE_RESERVATIONS: usize = 512;
 const MAX_CONTRACT_MIRRORS: usize = 1_024;
 const MAX_BOUND_FILES: usize = 4_096;
 const MAX_SESSION_SHOWN: usize = 2_048;
+const MAX_CAUSAL_NOTICES: usize = 256;
 const MAX_SNIPPET_BYTES: usize = 200;
 const MAX_READ_BYTES_FOR_HASH: usize = 2 * 1024 * 1024;
 
@@ -104,6 +105,16 @@ pub struct SessionShownEntry {
     pub last_seq: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct CausalNotice {
+    pub target_canonical_path: String,
+    pub source_canonical_path: String,
+    pub source_content_hash: u64,
+    pub editor_session_id: String,
+    pub symbols_summary: String,
+    pub last_seq: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LlscMonitor {
     pub seq: u64,
@@ -111,6 +122,7 @@ pub struct LlscMonitor {
     pub contract_mirrors: Vec<ContractMirror>,
     pub bound_files: Vec<BoundFileMirror>,
     pub session_shown: Vec<SessionShownEntry>,
+    pub causal_notices: Vec<CausalNotice>,
 }
 
 #[derive(Clone, Debug)]
@@ -481,6 +493,59 @@ impl LlscMonitor {
             last_seq: seq,
         });
         true
+    }
+
+    /// Record 1-hop cross-file caller notices emitted after `editor_session_id` modified
+    /// `source_canonical_path` (at `source_content_hash`), so sibling sessions editing any
+    /// downstream `caller_path` receive a 1-time contract-verification alert in `< 3 ms`.
+    pub fn record_causal_impacts(
+        &mut self,
+        editor_session_id: &str,
+        source_canonical_path: &str,
+        source_content_hash: u64,
+        callers: &[(String, String)],
+    ) -> bool {
+        if callers.is_empty() || is_ephemeral_or_generated_path(source_canonical_path) {
+            return false;
+        }
+        let mut changed = false;
+        for (caller_path, syms) in callers {
+            if caller_path == source_canonical_path || is_ephemeral_or_generated_path(caller_path) {
+                continue;
+            }
+            let seq = self.next_seq();
+            let summary = truncate_snippet(syms);
+            if let Some(existing) = self.causal_notices.iter_mut().find(|n| {
+                n.target_canonical_path == *caller_path
+                    && n.source_canonical_path == source_canonical_path
+            }) {
+                existing.source_content_hash = source_content_hash;
+                existing.editor_session_id = editor_session_id.to_string();
+                existing.symbols_summary = summary;
+                existing.last_seq = seq;
+                changed = true;
+                continue;
+            }
+            if self.causal_notices.len() >= MAX_CAUSAL_NOTICES
+                && let Some((evict_idx, _)) = self
+                    .causal_notices
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, n)| n.last_seq)
+            {
+                self.causal_notices.swap_remove(evict_idx);
+            }
+            self.causal_notices.push(CausalNotice {
+                target_canonical_path: caller_path.clone(),
+                source_canonical_path: source_canonical_path.to_string(),
+                source_content_hash,
+                editor_session_id: editor_session_id.to_string(),
+                symbols_summary: summary,
+                last_seq: seq,
+            });
+            changed = true;
+        }
+        changed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -994,6 +1059,47 @@ impl LlscMonitor {
             }
         }
 
+        // 4. Cross-File Causal Upstream Notices (scalpel x sense-mesh integration):
+        // Warn once when another session modified an upstream file whose public symbols are
+        // called/referenced by `target_canonical_file`, unless this session already read the
+        // latest version of that upstream file.
+        if let Some(tf) = target_canonical_file {
+            let mut causal_shown_updates: Vec<(u64, u64)> = Vec::new();
+            for idx in 0..self.causal_notices.len() {
+                if self.causal_notices[idx].target_canonical_path != tf {
+                    continue;
+                }
+                if self.causal_notices[idx].editor_session_id == session_id {
+                    continue;
+                }
+                let src_path = &self.causal_notices[idx].source_canonical_path;
+                let src_hash = self.causal_notices[idx].source_content_hash;
+                let already_read_fresh = self.file_reservations.iter().any(|r| {
+                    r.session_id == session_id
+                        && r.canonical_path == *src_path
+                        && r.content_hash == src_hash
+                });
+                if already_read_fresh {
+                    continue;
+                }
+                let key_str = format!("causal:{src_path}:{tf}");
+                let causal_key = fnv1a_64(key_str.as_bytes());
+                let (_, prev_shown_fh) = self.get_session_shown(session_id, causal_key);
+                if src_hash != prev_shown_fh {
+                    let syms = &self.causal_notices[idx].symbols_summary;
+                    let sym_label = if syms.is_empty() { "contract" } else { syms.as_str() };
+                    causal_shown_updates.push((causal_key, src_hash));
+                    dirty = true;
+                    warnings.push(format!(
+                        "[CAUSAL UPSTREAM CHANGED] {src_path} (symbols: {sym_label}) was modified by another session and is referenced by {tf}. Re-read {src_path} to verify contract compatibility before editing."
+                    ));
+                }
+            }
+            for (ck, fh) in causal_shown_updates {
+                self.set_session_shown(session_id, ck, None, Some(fh));
+            }
+        }
+
         (warnings, dirty)
     }
 
@@ -1126,6 +1232,16 @@ impl LlscMonitor {
             put_u64(&mut out, s.shown_epoch);
             put_u64(&mut out, s.shown_file_hash);
             put_u64(&mut out, s.last_seq);
+        }
+
+        put_u32(&mut out, self.causal_notices.len() as u32);
+        for c in &self.causal_notices {
+            put_str(&mut out, &c.target_canonical_path);
+            put_str(&mut out, &c.source_canonical_path);
+            put_u64(&mut out, c.source_content_hash);
+            put_str(&mut out, &c.editor_session_id);
+            put_str(&mut out, &c.symbols_summary);
+            put_u64(&mut out, c.last_seq);
         }
 
         let csum = fnv1a_32(&out);
@@ -1271,6 +1387,28 @@ impl LlscMonitor {
             }
         }
 
+        let mut causal_notices = Vec::new();
+        if ver >= 2 && cur.pos < cur.buf.len() {
+            let n_cn = (cur.u32()? as usize).min(MAX_CAUSAL_NOTICES);
+            causal_notices.reserve(n_cn);
+            for _ in 0..n_cn {
+                let target_canonical_path = cur.str_val()?;
+                let source_canonical_path = cur.str_val()?;
+                let source_content_hash = cur.u64()?;
+                let editor_session_id = cur.str_val()?;
+                let symbols_summary = cur.str_val()?;
+                let last_seq = cur.u64()?;
+                causal_notices.push(CausalNotice {
+                    target_canonical_path,
+                    source_canonical_path,
+                    source_content_hash,
+                    editor_session_id,
+                    symbols_summary,
+                    last_seq,
+                });
+            }
+        }
+
         // Drop any previously saved ephemeral/generated raw file reservations unless explicitly bound.
         let mut mon = Self {
             seq,
@@ -1278,6 +1416,7 @@ impl LlscMonitor {
             contract_mirrors,
             bound_files,
             session_shown,
+            causal_notices,
         };
         let bound_paths: Vec<String> = mon
             .bound_files
